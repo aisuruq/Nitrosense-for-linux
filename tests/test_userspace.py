@@ -184,6 +184,23 @@ class StateTest(FakeSysfsTest):
         self.assertEqual(read(self.gaming, "win_key"), "0")
         self.assertEqual(read(self.gaming, "lcd_overdrive"), "0")   # None: untouched
 
+    def test_static_keyboard_apply_sets_zones_before_backlight_effect(self):
+        state = st.load()
+        calls = []
+        with (
+            mock.patch.object(
+                self.hw, "set_kb_zone",
+                side_effect=lambda zone, color: calls.append(("zone", zone)),
+            ),
+            mock.patch.object(
+                self.hw, "set_kb_backlight",
+                side_effect=lambda effect, *_: calls.append(("effect", effect)),
+            ),
+        ):
+            st.apply_keyboard(self.hw, state)
+        self.assertEqual(calls, [("zone", 1), ("zone", 2), ("zone", 3), ("zone", 4),
+                                 ("effect", "static")])
+
     def test_apply_reports_errors_and_continues(self):
         self.hw.generic = None          # APGeAction block missing on this machine
         s = st.load()
@@ -494,8 +511,21 @@ class DynamicLightingTest(FakeSysfsTest):
         saved = load_json(self.state_file)["keyboard"]
         self.assertEqual(saved["dynamic"]["mode"], "aurora")
         self.assertEqual((saved["dynamic"]["color1"], saved["dynamic"]["speed"]), ("00ff00", 3))
-        self.assertEqual(read(self.gaming, "kb_backlight"), "0 0 75 0 000000")   # static base
+        self.assertEqual(read(self.gaming, "kb_backlight"), "0 0 100 0 000000")
         self.assertEqual(self.zones(), ["000000"] * 4)      # the loop paints them, not the CLI
+
+    def test_dynamic_state_is_saved_before_starting_the_service(self):
+        state = st.load()
+        state["keyboard"]["dynamic"]["mode"] = "aurora"
+
+        def verify_saved_state(*args):
+            self.assertEqual(load_json(self.state_file)["keyboard"]["dynamic"]["mode"], "aurora")
+            self.calls.append(args)
+            return SimpleNamespace(returncode=0, stderr="")
+
+        lightd._systemctl = verify_saved_state
+        lightd.set_dynamic(self.hw, state)
+        self.assertEqual(self.calls, [("enable", lightd.UNIT), ("reload-or-restart", lightd.UNIT)])
 
     def test_light_off_stops_first_then_restores_the_firmware_effect(self):
         self.run_cli("kb", "static", "--zones", "ff0000", "00ff00", "0000ff", "ffffff")
@@ -536,7 +566,25 @@ class DynamicLightingTest(FakeSysfsTest):
 
     def test_loop_paints_the_zones_and_sets_the_base(self):
         self.run_cli("light", "aurora", "--color1", "ff0000", "--color2", "0000ff", "--brightness", "50")
-        self.assertEqual(lightd.run(self.hw, fps=40, max_seconds=0.5), 0)
+        calls = []
+        set_zone = self.hw.set_kb_zone
+        set_backlight = self.hw.set_kb_backlight
+
+        def record_zone(zone, color):
+            calls.append(("zone", zone))
+            set_zone(zone, color)
+
+        def record_backlight(*args):
+            calls.append(("backlight", args[0]))
+            set_backlight(*args)
+
+        with (
+            mock.patch.object(self.hw, "set_kb_zone", side_effect=record_zone),
+            mock.patch.object(self.hw, "set_kb_backlight", side_effect=record_backlight),
+        ):
+            self.assertEqual(lightd.run(self.hw, fps=40, max_seconds=0.5), 0)
+        self.assertEqual(calls[:5], [("zone", 1), ("zone", 2), ("zone", 3), ("zone", 4),
+                                     ("backlight", "static")])
         self.assertEqual(read(self.gaming, "kb_backlight"), "0 0 50 0 000000")
         zones = self.zones()
         self.assertEqual(len(set(zones)), 4)                # phase offset gives each zone its own colour
@@ -592,12 +640,13 @@ class SystemFilesTest(unittest.TestCase):
         self.assertIn("After=systemd-udev-settle.service", unit)
         self.assertIn("ExecStart=/usr/bin/nitrosense-ctl restore", unit)
 
-    def test_lights_unit_has_state_and_wmi_conditions(self):
+    def test_lights_unit_waits_for_driver_by_restarting_on_failure(self):
         root = os.path.dirname(os.path.dirname(__file__))
         with open(os.path.join(root, "data/nitrosense-lights.service")) as f:
             unit = f.read()
         self.assertIn("ConditionPathExists=/var/lib/nitrosense/state.json", unit)
-        self.assertIn("ConditionPathIsDirectory=/sys/bus/wmi/devices/", unit)
+        self.assertNotIn("ConditionPathIsDirectory=/sys/bus/wmi/devices/", unit)
+        self.assertIn("StartLimitIntervalSec=0", unit)
         self.assertIn("Restart=on-failure", unit)
 
 

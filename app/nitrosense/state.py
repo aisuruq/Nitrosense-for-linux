@@ -262,13 +262,12 @@ def apply_fans(hw: Hardware, state: dict) -> list[str]:
 def apply_keyboard(hw: Hardware, state: dict) -> None:
     kb = state["keyboard"]
     if kb["dynamic"]["mode"]:
-        # the animation loop paints the zones; the firmware only needs the static base
-        hw.set_kb_backlight("static", kb["brightness"])
+        # The animation loop paints the zones before enabling the static backlight.
         return
-    hw.set_kb_backlight(kb["effect"], kb["brightness"], kb["speed"], kb["direction"], kb["color"])
     if kb["effect"] == "static":
         for zone, color in enumerate(kb["zones"], start=1):
             hw.set_kb_zone(zone, color)
+    hw.set_kb_backlight(kb["effect"], kb["brightness"], kb["speed"], kb["direction"], kb["color"])
 
 
 def apply(hw: Hardware, state: dict) -> list[str]:

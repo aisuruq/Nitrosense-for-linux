@@ -68,6 +68,8 @@ def run(hw: Hardware, fps: int = FPS, max_seconds: float | None = None) -> int:
     last: list[str | None] = [None] * effects.ZONES
     last_sensors: float | None = None
     last_full = 0.0
+    base_pending = False
+    brightness = 100
     target = {"cpu_temp": None, "gpu_temp": None, "cpu_load": 0.0}
     start = time.monotonic()
 
@@ -86,10 +88,8 @@ def run(hw: Hardware, fps: int = FPS, max_seconds: float | None = None) -> int:
             last = [None] * effects.ZONES
             if mode is None:
                 return 0        # nothing to animate: let the service finish
-            try:
-                hw.set_kb_backlight("static", kb["brightness"])
-            except OSError:
-                pass
+            brightness = kb["brightness"]
+            base_pending = True
 
         if last_sensors is None or t - last_sensors >= SENSOR_PERIOD:
             last_sensors = t
@@ -107,13 +107,22 @@ def run(hw: Hardware, fps: int = FPS, max_seconds: float | None = None) -> int:
         refresh = t - last_full >= REFRESH_PERIOD
         if refresh:
             last_full = t
+        frame_ok = True
         for zone, color in enumerate(colors, start=1):
             if refresh or color != last[zone - 1]:
                 try:
                     hw.set_kb_zone(zone, color)
                     last[zone - 1] = color
                 except OSError:
+                    frame_ok = False
                     pass        # e.g. mid-suspend: the next refresh retries
+
+        if base_pending and frame_ok:
+            try:
+                hw.set_kb_backlight("static", brightness)
+                base_pending = False
+            except OSError:
+                pass
 
         time.sleep(max(0.0, 1 / fps - (time.monotonic() - now)))
     return 0
@@ -150,7 +159,7 @@ def stop_service() -> None:
 def set_dynamic(hw: Hardware, state: dict) -> None:
     """Make the hardware match state['keyboard']['dynamic'] (start or stop the animation)."""
     if state["keyboard"]["dynamic"]["mode"]:
-        st.apply_keyboard(hw, state)    # static base at the chosen brightness
+        st.save(state)                  # the service reads its mode from the saved state
         start_service()
     else:
         stop_service()                  # first, or the loop could repaint after the restore

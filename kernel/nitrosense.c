@@ -39,6 +39,7 @@
 /* AcerGamingFunction method ids (WmiMethodId qualifiers of the MOF) */
 enum ns_gaming_method {
 	NS_SET_GAMING_PROFILE		= 1,
+	NS_SET_GAMING_LED		= 2,
 	NS_GET_GAMING_PROFILE		= 3,
 	NS_GET_GAMING_SYS_INFO		= 5,
 	NS_SET_GAMING_RGB_KB		= 6,
@@ -112,6 +113,7 @@ enum ns_fan_behavior {
 /* Keyboard backlight effects (SetGamingKBBacklight byte 0) */
 #define NS_KB_EFFECT_WAVE	3
 #define NS_KB_WAVE_FLAG		0x08
+#define NS_KB_ENABLE_ALL_ZONES	(0x08ULL | (0x0fULL << 40))
 
 static unsigned int bk_hotkey = 132;
 module_param(bk_hotkey, uint, 0444);
@@ -587,6 +589,27 @@ NS_KB_ZONE_ATTR(2);
 NS_KB_ZONE_ATTR(3);
 NS_KB_ZONE_ATTR(4);
 
+static void ns_enable_keyboard_zones(struct ns_gaming *ns)
+{
+	u64 info;
+	int query_ret, enable_ret;
+
+	mutex_lock(&ns_lock);
+	query_ret = ns_call_int(ns->wdev, NS_GET_GAMING_SYS_INFO, 0, 4, &info);
+	enable_ret = ns_call_int(ns->wdev, NS_SET_GAMING_LED,
+				 NS_KB_ENABLE_ALL_ZONES, 8, NULL);
+	mutex_unlock(&ns_lock);
+
+	if (query_ret)
+		dev_warn(&ns->wdev->dev, "keyboard activation preflight failed: %d\n",
+			 query_ret);
+	if (enable_ret)
+		dev_warn(&ns->wdev->dev, "cannot enable keyboard RGB zones: %d\n",
+			 enable_ret);
+	else
+		dev_info(&ns->wdev->dev, "firmware accepted keyboard-zone activation request\n");
+}
+
 /* win_key: 1 = Windows/Menu keys enabled, 0 = locked (gaming mode) */
 static ssize_t win_key_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
@@ -701,6 +724,7 @@ static int ns_gaming_probe(struct wmi_device *wdev, const void *context)
 	if (IS_ERR(hwmon))
 		return PTR_ERR(hwmon);
 
+	ns_enable_keyboard_zones(ns);
 	dev_info(&wdev->dev, "Acer gaming interface ready (modes 0x%02x)\n", modes);
 	return 0;
 }
