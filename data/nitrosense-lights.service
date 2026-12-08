@@ -3,7 +3,8 @@
 [Unit]
 Description=NitroSense dynamic keyboard lighting
 # Enabled and started by `nitrosense-ctl light <mode>`; `nitrosense-ctl light off` disables it.
-ConditionPathExists=/sys/bus/wmi/devices/7A4DDFE7-5B5D-40B4-8595-4408E0CC7F56
+ConditionPathExists=/var/lib/nitrosense/state.json
+ConditionPathIsDirectory=/sys/bus/wmi/devices/7A4DDFE7-5B5D-40B4-8595-4408E0CC7F56
 
 [Service]
 ExecStart=/usr/bin/nitrosense-ctl light run

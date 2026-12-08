@@ -19,7 +19,7 @@ from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "app"))
 
-from nitrosense import cli, effects, lightd, state as st  # noqa: E402
+from nitrosense import cli, effects, i18n, lightd, state as st  # noqa: E402
 from nitrosense.hw import GAMING_GUID, GENERIC_GUID, Hardware, calibrate  # noqa: E402
 
 GAMING_FILES = {
@@ -103,6 +103,30 @@ class HardwareTest(FakeSysfsTest):
         self.assertEqual(self.hw.get_fan("gpu").mode, "custom")
         self.assertEqual(self.hw.get_fan("gpu").percent, 30)
 
+    def test_fan_custom_sequence_enable_then_pwm(self):
+        calls = []
+        original = self.hw._set
+
+        def record(base, name, value):
+            calls.append((name, value))
+            original(base, name, value)
+
+        self.hw._set = record
+        self.hw.set_fan("cpu", "custom", 60)
+        self.assertEqual(calls, [("pwm1_enable", 1), ("pwm1", 153)])
+
+    def test_fan_rejects_invalid_pwm(self):
+        for value in (-1, 101, True, 12.5, "50"):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    self.hw.set_fan("cpu", "custom", value)
+
+    def test_auto_and_max_report_no_fake_custom_percent(self):
+        self.hw.set_fan("cpu", "auto")
+        self.assertEqual(vars(self.hw.get_fan("cpu")), {"mode": "auto", "percent": 0})
+        self.hw.set_fan("cpu", "max")
+        self.assertEqual(vars(self.hw.get_fan("cpu")), {"mode": "max", "percent": 0})
+
     def test_fan_max_and_auto(self):
         self.hw.set_fan("cpu", "max")
         self.assertEqual(read(self.hwmon, "pwm1_enable"), "0")
@@ -167,7 +191,7 @@ class StateTest(FakeSysfsTest):
         errors = st.apply(self.hw, s)
         self.assertEqual(len(errors), 2)
         self.assertIn("CoolBoost", errors[0])
-        self.assertIn("retroiluminación", errors[1])
+        self.assertIn("backlight timeout", errors[1])
         self.assertEqual(read(self.gaming, "operating_mode"), "quiet")
         self.assertEqual(read(self.hwmon, "pwm1_enable"), "2")    # later steps still applied
 
@@ -176,6 +200,58 @@ class StateTest(FakeSysfsTest):
         s["coolboost"] = True
         self.assertEqual(st.save(s), self.state_file)
         self.assertTrue(st.load()["coolboost"])
+
+    def test_corrupt_json_falls_back_to_defaults(self):
+        with open(self.state_file, "w") as f:
+            f.write("{ invalid")
+        s = st.load()
+        self.assertEqual(s, st.DEFAULTS)
+
+    def test_save_rejects_invalid_configuration(self):
+        s = st.load()
+        s["fans"]["cpu"]["percent"] = 101
+        with self.assertRaises(ValueError):
+            st.save(s)
+
+    def test_save_permissions_are_group_writable(self):
+        st.save(st.load())
+        self.assertEqual(os.stat(self.state_file).st_mode & 0o777, 0o664)
+
+    def test_apply_fans_reports_partial_errors(self):
+        s = st.load()
+        s["fan_mode"] = "custom"
+        s["fans"]["cpu"] = {"auto": False, "percent": 60}
+        s["fans"]["gpu"] = {"auto": False, "percent": 70}
+
+        def set_fan(fan, mode, percent=None):
+            if fan == "cpu":
+                raise OSError("error CPU")
+
+        self.hw.set_fan = set_fan
+        errors = st.apply_fans(self.hw, s)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("CPU", errors[0])
+
+    def test_concurrent_updates_preserve_other_fields(self):
+        st.save(st.load())
+
+        def update_coolboost(value):
+            st.update(lambda s: s.update(coolboost=value))
+
+        def update_fan(value):
+            st.update(lambda s: s.update(operating_mode=value))
+
+        threads = [
+            threading.Thread(target=update_coolboost, args=(True,)),
+            threading.Thread(target=update_fan, args=("turbo",)),
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        saved = st.load()
+        self.assertTrue(saved["coolboost"])
+        self.assertEqual(saved["operating_mode"], "turbo")
 
 
 class CliTest(FakeSysfsTest):
@@ -189,6 +265,9 @@ class CliTest(FakeSysfsTest):
         code, out = self.run_cli("status", "--json")
         self.assertEqual(code, 0)
         data = json.loads(out)
+        self.assertTrue(data["available"])
+        self.assertIn("state_file", data)
+        self.assertEqual(data["errors"], [])
         self.assertEqual(data["cpu_temp"], 45.0)
         self.assertEqual(data["operating_modes"], ["quiet", "default", "extreme", "turbo"])
         self.assertEqual(data["fans"]["cpu"]["mode"], "auto")
@@ -231,12 +310,67 @@ class CliTest(FakeSysfsTest):
         self.assertEqual(read(self.hwmon, "pwm1_enable"), "0")
         self.assertEqual(read(self.hwmon, "pwm2_enable"), "0")
 
+    def test_restore_does_not_apply_corrupt_or_missing_state(self):
+        with open(self.state_file, "w") as f:
+            f.write("{ broken")
+        before = read(self.gaming, "operating_mode")
+        self.assertEqual(self.run_cli("restore")[0], 0)
+        self.assertEqual(read(self.gaming, "operating_mode"), before)
+
     def test_driver_missing_exit_code(self):
         with mock.patch.dict(os.environ, {"NITROSENSE_SYSFS": os.path.join(self.tmp.name, "none")}):
             err = io.StringIO()
             with mock.patch("sys.stderr", err):
                 self.assertEqual(cli.main(["status"]), 2)
             self.assertIn("modprobe nitrosense", err.getvalue())
+
+
+class I18nTest(FakeSysfsTest):
+    def tearDown(self):
+        i18n.set_language("es")
+
+    def test_language_switch(self):
+        i18n.set_language("en")
+        self.assertEqual(i18n.tr("Ajustes"), "Settings")
+        self.assertEqual(i18n.tr("Thermal"), "Thermal")
+        i18n.set_language("es")
+        self.assertEqual(i18n.tr("Ajustes"), "Ajustes")
+        self.assertEqual(i18n.tr("Settings"), "Ajustes")
+        self.assertEqual(i18n.tr("Thermal"), "Termómetro")
+
+    def test_dynamic_mode_labels_are_translatable(self):
+        i18n.set_language("es")
+        self.assertEqual(i18n.tr(effects.MODES["thermal"][0]), "Termómetro")
+        i18n.set_language("en")
+        self.assertEqual(i18n.tr(effects.MODES["thermal"][0]), "Thermal")
+
+    def test_mode_confirmation_messages_are_translated(self):
+        i18n.set_language("en")
+        self.assertEqual(
+            i18n.tr("Operating mode changed to {mode}", mode="Quiet"),
+            "Operating mode changed to Quiet",
+        )
+        i18n.set_language("es")
+        self.assertEqual(
+            i18n.tr("Operating mode changed to {mode}", mode="Silencio"),
+            "Modo de funcionamiento cambiado a Silencio",
+        )
+
+    def test_language_persists_without_creating_hardware_state(self):
+        self.assertEqual(i18n.load_language(), "es")
+        i18n.save_language("en")
+        self.assertEqual(i18n.load_language(), "en")
+        self.assertFalse(os.path.exists(self.state_file))
+
+    def test_invalid_saved_language_falls_back_to_spanish(self):
+        os.makedirs(os.path.dirname(i18n.language_path()), exist_ok=True)
+        with open(i18n.language_path(), "w") as f:
+            f.write("xx\n")
+        self.assertEqual(i18n.load_language(), "es")
+
+    def test_invalid_language_cannot_be_saved(self):
+        with self.assertRaises(ValueError):
+            i18n.save_language("xx")
 
 
 def channels(color):
@@ -320,6 +454,14 @@ class CpuLoadTest(unittest.TestCase):
             write(175, 125)                     # +75 busy, +25 idle
             self.assertAlmostEqual(load.read(), 0.75)
             self.assertEqual(load.read(), 0.0)  # nothing elapsed
+
+    def test_malformed_proc_stat_is_safe(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "stat")
+            with open(path, "w") as f:
+                f.write("malformed\n")
+            load = lightd.CpuLoad(path)
+            self.assertEqual(load.read(), 0.0)
 
 
 class DynamicLightingTest(FakeSysfsTest):
@@ -419,6 +561,44 @@ class DynamicLightingTest(FakeSysfsTest):
     def test_loop_exits_at_once_when_no_mode_is_set(self):
         self.assertEqual(lightd.run(self.hw, fps=40, max_seconds=5), 0)
         self.assertEqual(self.zones(), ["000000"] * 4)
+
+    def test_stop_service_failure_is_reported(self):
+        lightd._systemctl = lambda *a: SimpleNamespace(
+            returncode=1, stderr="Failed to disable unit"
+        )
+        state = st.load()
+        state["keyboard"]["dynamic"]["mode"] = None
+        with self.assertRaisesRegex(RuntimeError, "Could not stop"):
+            lightd.stop_service()
+
+
+class SystemFilesTest(unittest.TestCase):
+    def test_installer_fails_before_dkms_changes_without_matching_headers(self):
+        root = os.path.dirname(os.path.dirname(__file__))
+        with open(os.path.join(root, "install.sh")) as f:
+            installer = f.read()
+        header_check = installer.index('[[ -d "/lib/modules/$KVER/build" ]]')
+        dkms_remove = installer.index('dkms remove -m nitrosense -v "$PKG_VERSION"')
+        self.assertLess(header_check, dkms_remove)
+        self.assertIn('dkms build -m nitrosense -v "$PKG_VERSION" -k "$KVER"', installer)
+        self.assertIn('dkms install -m nitrosense -v "$PKG_VERSION" -k "$KVER" --force', installer)
+        self.assertNotIn('/var/lib/dkms/nitrosense/*[!0-9.]*', installer)
+
+    def test_restore_unit_exists_and_has_driver_ready_ordering(self):
+        root = os.path.dirname(os.path.dirname(__file__))
+        with open(os.path.join(root, "data/nitrosense-restore.service")) as f:
+            unit = f.read()
+        self.assertIn("ConditionPathExists=/var/lib/nitrosense/state.json", unit)
+        self.assertIn("After=systemd-udev-settle.service", unit)
+        self.assertIn("ExecStart=/usr/bin/nitrosense-ctl restore", unit)
+
+    def test_lights_unit_has_state_and_wmi_conditions(self):
+        root = os.path.dirname(os.path.dirname(__file__))
+        with open(os.path.join(root, "data/nitrosense-lights.service")) as f:
+            unit = f.read()
+        self.assertIn("ConditionPathExists=/var/lib/nitrosense/state.json", unit)
+        self.assertIn("ConditionPathIsDirectory=/sys/bus/wmi/devices/", unit)
+        self.assertIn("Restart=on-failure", unit)
 
 
 if __name__ == "__main__":

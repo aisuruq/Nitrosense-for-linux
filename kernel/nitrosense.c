@@ -312,7 +312,10 @@ static int ns_hwmon_read(struct device *dev, enum hwmon_sensor_types type, u32 a
 				*val = 2;
 			}
 		} else {
-			*val = DIV_ROUND_CLOSEST(ns->fan_speed[channel] * 255, 100);
+			if (ns->fan_behavior[channel] == NS_FAN_CUSTOM)
+				*val = DIV_ROUND_CLOSEST(ns->fan_speed[channel] * 255, 100);
+			else
+				*val = 0;
 		}
 		mutex_unlock(&ns_lock);
 		return 0;

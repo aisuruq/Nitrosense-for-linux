@@ -30,9 +30,14 @@ class CpuLoad:
         self.prev = self._sample()
 
     def _sample(self):
-        with open(self.path) as f:
-            fields = [int(x) for x in f.readline().split()[1:]]
-        return sum(fields) - fields[3] - fields[4], sum(fields)   # busy, total (idle + iowait)
+        try:
+            with open(self.path) as f:
+                fields = [int(x) for x in f.readline().split()[1:]]
+            if len(fields) < 5:
+                raise ValueError("incomplete /proc/stat record")
+            return sum(fields) - fields[3] - fields[4], sum(fields)
+        except (OSError, ValueError, IndexError):
+            return 0, 0
 
     def read(self) -> float:
         busy, total = self._sample()
@@ -127,14 +132,19 @@ def start_service() -> None:
         result = _systemctl("reload-or-restart", UNIT)
     if result.returncode != 0:
         raise RuntimeError(
-            "No se pudo iniciar el servicio de iluminación dinámica "
-            f"({result.stderr.strip() or 'systemctl falló'}). "
-            "Puedes ejecutarlo a mano con: nitrosense-ctl light run"
+            "Could not start the dynamic lighting service "
+            f"({result.stderr.strip() or 'systemctl failed'}). "
+            "You can run it manually with: nitrosense-ctl light run"
         )
 
 
 def stop_service() -> None:
-    _systemctl("disable", "--now", UNIT)    # a failure here only means it was not running
+    result = _systemctl("disable", "--now", UNIT)
+    if result.returncode != 0 and "not loaded" not in result.stderr.lower():
+        raise RuntimeError(
+            f"Could not stop the dynamic lighting service "
+            f"({result.stderr.strip() or 'systemctl failed'})."
+        )
 
 
 def set_dynamic(hw: Hardware, state: dict) -> None:

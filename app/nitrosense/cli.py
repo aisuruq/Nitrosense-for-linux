@@ -6,8 +6,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
+import time
 
 from . import __version__, effects, lightd, state as st
 from .hw import FANS, KB_DIRECTIONS, KB_EFFECTS, DriverMissing, Hardware, NoPermission
@@ -18,38 +20,77 @@ ON_OFF = {"on": True, "off": False, "1": True, "0": False}
 def _color(value: str) -> str:
     value = value.lstrip("#").lower()
     if not re.fullmatch(r"[0-9a-f]{6}", value):
-        raise argparse.ArgumentTypeError("usa un color RRGGBB, por ejemplo ff0000")
+        raise argparse.ArgumentTypeError("use an RRGGBB colour, for example ff0000")
     return value
 
 
 def _percent_or_auto(value: str):
     if value == "auto":
         return "auto"
-    n = int(value)
+    try:
+        n = int(value)
+    except (TypeError, ValueError) as e:
+        raise argparse.ArgumentTypeError("use a percentage from 0 to 100 or 'auto'") from e
     if not 0 <= n <= 100:
-        raise argparse.ArgumentTypeError("el porcentaje va de 0 a 100")
+        raise argparse.ArgumentTypeError("percentage must be from 0 to 100")
     return n
 
 
 def cmd_status(hw: Hardware, args) -> int:
-    s = hw.sensors()
+    errors = []
     data = {
-        "cpu_temp": s.cpu_temp, "gpu_temp": s.gpu_temp, "system_temp": s.sys_temp,
-        "cpu_fan_rpm": s.cpu_fan, "gpu_fan_rpm": s.gpu_fan,
-        "operating_mode": hw.get_mode(), "operating_modes": hw.mode_choices(),
-        "fans": {f: vars(hw.get_fan(f)) for f in FANS},
+        "available": hw.available,
+        "writable": hw.writable(),
+        "cpu_temp": None, "gpu_temp": None, "system_temp": None,
+        "cpu_fan_rpm": None, "gpu_fan_rpm": None,
+        "operating_mode": None, "operating_modes": [],
+        "fans": {},
+        "state_file": st.SYSTEM_STATE,
+        "state_exists": os.path.isfile(st.SYSTEM_STATE),
+        "state_valid": st.load_validated() is not None,
     }
+    if not hw.available:
+        data["errors"] = ["The 'nitrosense' driver is not loaded. Run: sudo modprobe nitrosense"]
+        if args.json:
+            print(json.dumps(data, indent=2))
+        else:
+            print("NitroSense    no disponible")
+            print("Diagnosis     The 'nitrosense' driver is not loaded")
+            print("Action        Run: sudo modprobe nitrosense", file=sys.stderr)
+        return 2
+
+    try:
+        s = hw.sensors()
+        data.update(cpu_temp=s.cpu_temp, gpu_temp=s.gpu_temp, system_temp=s.sys_temp,
+                    cpu_fan_rpm=s.cpu_fan, gpu_fan_rpm=s.gpu_fan)
+    except (OSError, DriverMissing, ValueError) as e:
+        errors.append(f"sensores/hwmon: {e}")
+
+    for key, getter in (("operating_mode", hw.get_mode), ("operating_modes", hw.mode_choices)):
+        try:
+            data[key] = getter()
+        except (OSError, DriverMissing, ValueError) as e:
+            errors.append(f"{key}: {e}")
+    for fan in FANS:
+        try:
+            data["fans"][fan] = vars(hw.get_fan(fan))
+        except (OSError, DriverMissing, ValueError) as e:
+            data["fans"][fan] = None
+            errors.append(f"{fan.upper()} fan: {e}")
     for key, getter in (("coolboost", hw.get_coolboost), ("kb_timeout", hw.get_kb_timeout),
                         ("lcd_overdrive", hw.get_lcd_overdrive), ("win_key", hw.get_win_key)):
         try:
             data[key] = getter()
-        except (OSError, DriverMissing):
+        except (OSError, DriverMissing, ValueError) as e:
             data[key] = None
+            errors.append(f"{key}: {e}")
     try:
         data["keyboard"] = vars(hw.get_kb_backlight())
         data["keyboard"]["zones"] = [hw.get_kb_zone(z) for z in range(1, 5)]
-    except OSError:
+    except (OSError, DriverMissing, ValueError) as e:
         data["keyboard"] = None
+        errors.append(f"keyboard: {e}")
+    data["errors"] = errors
 
     if args.json:
         print(json.dumps(data, indent=2))
@@ -58,21 +99,27 @@ def cmd_status(hw: Hardware, args) -> int:
     def t(v):
         return "n/d" if v is None else f"{v:.0f} °C"
 
-    print(f"CPU            {t(s.cpu_temp):>8}   ventilador {s.cpu_fan or 0:>5} RPM")
-    print(f"GPU            {t(s.gpu_temp):>8}   ventilador {s.gpu_fan or 0:>5} RPM")
-    print(f"Sistema        {t(s.sys_temp):>8}")
-    print(f"Modo           {data['operating_mode']}  (disponibles: {' '.join(data['operating_modes'])})")
+    print(f"CPU            {t(data['cpu_temp']):>8}   fan {data['cpu_fan_rpm'] or 0:>5} RPM")
+    print(f"GPU            {t(data['gpu_temp']):>8}   fan {data['gpu_fan_rpm'] or 0:>5} RPM")
+    print(f"System         {t(data['system_temp']):>8}")
+    print(f"Mode           {data['operating_mode']}  (available: {' '.join(data['operating_modes'])})")
     for f in FANS:
         fan = data["fans"][f]
-        print(f"Ventilador {f.upper()} {fan['mode']}" + (f" {fan['percent']} %" if fan["mode"] == "custom" else ""))
+        if fan:
+            print(f"{f.upper()} fan {fan['mode']}" + (f" {fan['percent']} %" if fan["mode"] == "custom" else ""))
+        else:
+            print(f"{f.upper()} fan n/a")
     print(f"CoolBoost      {data['coolboost']}")
     if data["keyboard"]:
         kb = data["keyboard"]
-        print(f"Teclado        efecto {kb['effect']}, brillo {kb['brightness']} %, zonas {' '.join(kb['zones'])}")
+        print(f"Keyboard       effect {kb['effect']}, brightness {kb['brightness']} %, zones {' '.join(kb['zones'])}")
         dyn = st.load()["keyboard"]["dynamic"]["mode"]
         if dyn:
-            print(f"Modo dinámico  {dyn}")
-    return 0
+            print(f"Dynamic mode   {dyn}")
+    print(f"Configuration  {'valid' if data['state_valid'] else 'missing or invalid'}")
+    for error in errors:
+        print(f"Diagnosis      {error}")
+    return 1 if errors else 0
 
 
 def cmd_mode(hw: Hardware, args) -> int:
@@ -80,37 +127,40 @@ def cmd_mode(hw: Hardware, args) -> int:
         print(hw.get_mode())
         return 0
     hw.set_mode(args.mode)
-    state = st.load()
-    state["operating_mode"] = args.mode
-    st.save(state)
+    st.update(lambda state: state.update(operating_mode=args.mode))
     return 0
 
 
 def cmd_fan(hw: Hardware, args) -> int:
+    def mutate(state):
+        state["fan_mode"] = args.mode
+        if args.mode == "custom":
+            for fan in FANS:
+                value = getattr(args, fan)
+                if value == "auto":
+                    state["fans"][fan]["auto"] = True
+                elif value is not None:
+                    state["fans"][fan] = {"auto": False, "percent": value}
     state = st.load()
-    state["fan_mode"] = args.mode
-    if args.mode == "custom":
-        for fan in FANS:
-            value = getattr(args, fan)
-            if value == "auto":
-                state["fans"][fan]["auto"] = True
-            elif value is not None:
-                state["fans"][fan] = {"auto": False, "percent": value}
-    st.apply_fans(hw, state)
-    st.save(state)
-    return 0
+    mutate(state)
+    errors = st.apply_fans(hw, state)
+    if errors:
+        for error in errors:
+            print(f"nitrosense-ctl: {error}", file=sys.stderr)
+    st.update(mutate)
+    return 1 if errors else 0
 
 
 def cmd_toggle(setter, key_path):
     def run(hw: Hardware, args) -> int:
         value = ON_OFF[args.state]
         setter(hw, value)
-        state = st.load()
-        target = state
-        for key in key_path[:-1]:
-            target = target[key]
-        target[key_path[-1]] = value
-        st.save(state)
+        def mutate(state):
+            target = state
+            for key in key_path[:-1]:
+                target = target[key]
+            target[key_path[-1]] = value
+        st.update(mutate)
         return 0
     return run
 
@@ -129,11 +179,11 @@ def cmd_kb(hw: Hardware, args) -> int:
     if args.zones:
         zones = args.zones + [args.zones[-1]] * (4 - len(args.zones))
         kb["zones"] = zones[:4]
+    st.save(state)
     if was_dynamic:
         lightd.set_dynamic(hw, state)   # stops the animation, then applies the firmware effect
     else:
         st.apply_keyboard(hw, state)
-    st.save(state)
     return 0
 
 
@@ -153,69 +203,80 @@ def cmd_light(hw: Hardware, args) -> int:
             dyn[key] = getattr(args, key)
     if args.brightness is not None:
         kb["brightness"] = args.brightness
-    lightd.set_dynamic(hw, state)
     st.save(state)
+    lightd.set_dynamic(hw, state)
     return 0
 
 
 def cmd_restore(hw: Hardware, args) -> int:
-    errors = st.apply(hw, st.load())
+    if not os.path.exists(st.SYSTEM_STATE):
+        return 0
+    errors = []
+    for attempt in range(3):
+        state = st.load_validated()
+        if state is None:
+            return 0
+        errors = st.apply(hw, state)
+        if not errors:
+            return 0
+        if attempt < 2:
+            time.sleep(0.5)
     for e in errors:
         print(f"nitrosense-ctl: {e}", file=sys.stderr)
     return 1 if errors else 0
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="nitrosense-ctl", description="Control de Acer NitroSense en Linux")
+    p = argparse.ArgumentParser(prog="nitrosense-ctl", description="Acer NitroSense controls for Linux")
     p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = p.add_subparsers(dest="command", required=True)
 
-    s = sub.add_parser("status", help="temperaturas, ventiladores y ajustes actuales")
+    s = sub.add_parser("status", help="temperatures, fans and current settings")
     s.add_argument("--json", action="store_true")
     s.set_defaults(func=cmd_status)
 
-    s = sub.add_parser("mode", help="ver o cambiar el modo de funcionamiento")
+    s = sub.add_parser("mode", help="view or change operating mode")
     s.add_argument("mode", nargs="?", choices=["quiet", "default", "extreme", "turbo"])
     s.set_defaults(func=cmd_mode)
 
-    s = sub.add_parser("fan", help="modo de ventiladores: auto, max o custom")
+    s = sub.add_parser("fan", help="fan mode: auto, max or custom")
     s.add_argument("mode", choices=["auto", "max", "custom"])
-    s.add_argument("--cpu", type=_percent_or_auto, help="0-100 o 'auto' (solo custom)")
-    s.add_argument("--gpu", type=_percent_or_auto, help="0-100 o 'auto' (solo custom)")
+    s.add_argument("--cpu", type=_percent_or_auto, help="0-100 or 'auto' (custom mode only)")
+    s.add_argument("--gpu", type=_percent_or_auto, help="0-100 or 'auto' (custom mode only)")
     s.set_defaults(func=cmd_fan)
 
     for name, setter, path, help_text in (
         ("coolboost", lambda hw, v: hw.set_coolboost(v), ["coolboost"], "CoolBoost on/off"),
-        ("winkey", lambda hw, v: hw.set_win_key(v), ["win_key"], "teclas Windows/Menú on/off"),
+        ("winkey", lambda hw, v: hw.set_win_key(v), ["win_key"],         "Windows/Menu keys on/off"),
         ("overdrive", lambda hw, v: hw.set_lcd_overdrive(v), ["lcd_overdrive"], "LCD overdrive on/off"),
         ("kbtimeout", lambda hw, v: hw.set_kb_timeout(v), ["keyboard", "timeout"],
-         "apagar la retroiluminación tras 30 s de inactividad"),
+         "turn off backlight after 30 s of inactivity"),
     ):
         s = sub.add_parser(name, help=help_text)
         s.add_argument("state", choices=["on", "off"])
         s.set_defaults(func=cmd_toggle(setter, path))
 
-    s = sub.add_parser("kb", help="iluminación del teclado")
+    s = sub.add_parser("kb", help="keyboard lighting")
     s.add_argument("effect", choices=list(KB_EFFECTS))
     s.add_argument("--brightness", type=int, choices=[0, 25, 50, 75, 100])
     s.add_argument("--speed", type=int, choices=range(1, 10), metavar="1-9")
     s.add_argument("--direction", choices=list(KB_DIRECTIONS))
-    s.add_argument("--color", type=_color, help="color RRGGBB del efecto")
+    s.add_argument("--color", type=_color, help="RRGGBB effect colour")
     s.add_argument("--zones", type=_color, nargs="+", metavar="RRGGBB",
-                   help="colores de las 4 zonas en modo static")
+                   help="four zone colours in static mode")
     s.set_defaults(func=cmd_kb)
 
-    s = sub.add_parser("light", help="modos de iluminación dinámicos (animados por software)")
+    s = sub.add_parser("light", help="software-animated dynamic lighting modes")
     s.add_argument("mode", choices=[*effects.MODES, "off", "list", "run"],
-                   help="termómetro, aurora, carga, brasas; 'off' vuelve al efecto normal, "
-                        "'list' los describe, 'run' ejecuta la animación en primer plano")
-    s.add_argument("--color1", type=_color, help="primer color (aurora)")
-    s.add_argument("--color2", type=_color, help="segundo color (aurora)")
+                   help="thermal, aurora, load, ember; 'off' restores the firmware effect, "
+                        "'list' describes modes, 'run' executes the animation")
+    s.add_argument("--color1", type=_color, help="first colour (aurora)")
+    s.add_argument("--color2", type=_color, help="second colour (aurora)")
     s.add_argument("--speed", type=int, choices=range(1, 10), metavar="1-9")
     s.add_argument("--brightness", type=int, choices=[0, 25, 50, 75, 100])
     s.set_defaults(func=cmd_light)
 
-    s = sub.add_parser("restore", help="volver a aplicar los ajustes guardados")
+    s = sub.add_parser("restore", help="reapply saved settings")
     s.set_defaults(func=cmd_restore)
     return p
 
@@ -224,13 +285,18 @@ def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
     hw = Hardware()
     try:
+        if args.command == "status":
+            return args.func(hw, args)
         hw.require()
         return args.func(hw, args)
+    except (KeyError, TypeError, ValueError) as e:
+        print(f"nitrosense-ctl: invalid configuration or response ({e})", file=sys.stderr)
+        return 1
     except (DriverMissing, NoPermission, RuntimeError) as e:
         print(f"nitrosense-ctl: {e}", file=sys.stderr)
         return 2
     except OSError as e:
-        print(f"nitrosense-ctl: el firmware rechazó la orden ({e.strerror or e})", file=sys.stderr)
+        print(f"nitrosense-ctl: the firmware rejected the command ({e.strerror or e})", file=sys.stderr)
         return 1
 
 

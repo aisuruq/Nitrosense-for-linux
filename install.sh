@@ -44,29 +44,34 @@ dnf install -y dkms gcc make mokutil python3 python3-gobject python3-cairo gobje
     "kernel-devel-$KVER" 2>/dev/null \
   || dnf install -y dkms gcc make mokutil python3 python3-gobject python3-cairo gobject-introspection gtk4 libadwaita kernel-devel
 [[ -d "/lib/modules/$KVER/build" ]] || \
-    warn "no hay cabeceras para el kernel en ejecución ($KVER). Actualiza y reinicia: sudo dnf upgrade --refresh"
+    die "no hay cabeceras para el kernel en ejecución ($KVER). Reinicia con un kernel que tenga sus kernel-devel correspondientes y vuelve a ejecutar el instalador."
 
 # --- módulo del kernel (DKMS) -------------------------------------------------
 say "Compilando el módulo del kernel con DKMS…"
 # Una versión anterior de este script registró una versión inválida ("44 (Workstation Edition)",
 # tomada de /etc/os-release). Esa entrada rota hace fallar a `dkms remove`: se borra primero.
-for stale in /var/lib/dkms/nitrosense/*[!0-9.]* /usr/src/nitrosense-*[!0-9.]*; do
+for stale in "/var/lib/dkms/nitrosense/44 (Workstation Edition)" \
+             "/usr/src/nitrosense-44 (Workstation Edition)"; do
     if [[ -e $stale || -L $stale ]]; then
         warn "eliminando entrada DKMS antigua: ${stale##*/}"
         rm -rf -- "$stale"
     fi
 done
-dkms remove -m nitrosense -v "$PKG_VERSION" --all >/dev/null 2>&1 || true
-# si aún figura registrada, se borra su árbol a mano para que `dkms add` no se niegue
 if dkms status -m nitrosense -v "$PKG_VERSION" 2>/dev/null | grep -q nitrosense; then
-    rm -rf -- "/var/lib/dkms/nitrosense/$PKG_VERSION"
+    dkms remove -m nitrosense -v "$PKG_VERSION" --all
+fi
+if dkms status -m nitrosense -v "$PKG_VERSION" 2>/dev/null | grep -q nitrosense; then
+    die "DKMS no pudo quitar la instalación anterior de nitrosense/$PKG_VERSION"
 fi
 rm -rf "/usr/src/nitrosense-$PKG_VERSION"
 install -d "/usr/src/nitrosense-$PKG_VERSION"
 install -m 0644 "$SRC"/kernel/{nitrosense.c,Makefile,dkms.conf} "/usr/src/nitrosense-$PKG_VERSION/"
 dkms add -m nitrosense -v "$PKG_VERSION"
-dkms build -m nitrosense -v "$PKG_VERSION"
-dkms install -m nitrosense -v "$PKG_VERSION" --force
+dkms build -m nitrosense -v "$PKG_VERSION" -k "$KVER"
+dkms install -m nitrosense -v "$PKG_VERSION" -k "$KVER" --force
+if ! dkms status -m nitrosense -v "$PKG_VERSION" 2>/dev/null | grep -q "installed"; then
+    die "DKMS no confirmó la instalación del módulo nitrosense"
+fi
 echo nitrosense > /etc/modules-load.d/nitrosense.conf
 
 # --- Secure Boot ----------------------------------------------------------------
@@ -120,6 +125,10 @@ if [[ $NEED_MOK -eq 1 ]]; then
 fi
 
 modprobe -r nitrosense 2>/dev/null || true
+systemctl stop nitrosense-restore.service 2>/dev/null || true
+if [[ -n "$TARGET_USER" && "$TARGET_USER" != root ]]; then
+    systemctl --user --machine="$TARGET_USER@.host" stop nitrosense-lights.service 2>/dev/null || true
+fi
 if modprobe nitrosense; then
     udevadm trigger --subsystem-match=wmi --subsystem-match=hwmon --action=add
     udevadm settle || true

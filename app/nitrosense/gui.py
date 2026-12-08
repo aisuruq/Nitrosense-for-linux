@@ -14,28 +14,28 @@ gi.require_version("Adw", "1")
 gi.require_version("PangoCairo", "1.0")
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango, PangoCairo  # noqa: E402
 
-from . import APP_ID, __version__, effects, lightd, state as st  # noqa: E402
+from . import APP_ID, __version__, effects, i18n, lightd, state as st  # noqa: E402
 from .hw import FANS, KB_EFFECTS_WITH_COLOR, KB_EFFECTS_WITH_DIRECTION, Hardware  # noqa: E402
 
 ACCENT = (0.90, 0.0, 0.0)
 
 MODE_LABELS = {
-    "quiet": "Silencio",
-    "default": "Predeterminado",
-    "extreme": "Extremo",
+    "quiet": "Quiet",
+    "default": "Default",
+    "extreme": "Extreme",
     "turbo": "Turbo",
 }
-FAN_MODE_LABELS = {"auto": "Automático", "max": "Máximo", "custom": "Personalizado"}
+FAN_MODE_LABELS = {"auto": "Automatic", "max": "Maximum", "custom": "Custom"}
 EFFECTS = [
-    ("static", "Estático (4 zonas)"),
-    ("breathing", "Respiración"),
-    ("neon", "Neón"),
-    ("wave", "Ola"),
-    ("shifting", "Desplazamiento"),
+    ("static", "Static (4 zones)"),
+    ("breathing", "Breathing"),
+    ("neon", "Neon"),
+    ("wave", "Wave"),
+    ("shifting", "Shifting"),
     ("zoom", "Zoom"),
 ]
-DIRECTIONS = [(1, "Derecha a izquierda"), (2, "Izquierda a derecha")]
-DYNAMIC = [(None, "Desactivado"), *((mode, label) for mode, (label, _) in effects.MODES.items())]
+DIRECTIONS = [(1, "Right to left"), (2, "Left to right")]
+DYNAMIC = [(None, "Off"), *((mode, label) for mode, (label, _) in effects.MODES.items())]
 
 CSS = b"""
 @define-color accent_bg_color #e60000;
@@ -163,6 +163,8 @@ class NitroSenseWindow(Adw.ApplicationWindow):
         self.set_default_size(980, 720)
         self.hw = Hardware()
         self.state = st.load()
+        i18n.set_language(i18n.load_language())
+        self.pages = []
         self.cpu_usage = CpuUsage()
         self._loading = False
         self._debounce: dict[str, int] = {}
@@ -174,10 +176,9 @@ class NitroSenseWindow(Adw.ApplicationWindow):
         header = Adw.HeaderBar()
         switcher = Adw.ViewSwitcher(stack=self.stack, policy=Adw.ViewSwitcherPolicy.WIDE)
         header.set_title_widget(switcher)
-        menu = Gio.Menu()
-        menu.append("Reaplicar ajustes guardados", "app.restore")
-        menu.append("Acerca de NitroSense", "app.about")
-        header.pack_end(Gtk.MenuButton(icon_name="open-menu-symbolic", menu_model=menu))
+        self.menu_button = Gtk.MenuButton(icon_name="open-menu-symbolic")
+        header.pack_end(self.menu_button)
+        self._update_menu()
 
         content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         content.append(self.banner)
@@ -205,19 +206,31 @@ class NitroSenseWindow(Adw.ApplicationWindow):
     def toast(self, text: str) -> None:
         self.toasts.add_toast(Adw.Toast(title=GLib.markup_escape_text(text), timeout=4))
 
-    def do(self, action, *args) -> bool:
+    def _update_menu(self) -> None:
+        menu = Gio.Menu()
+        menu.append(i18n.tr("Reapply saved settings"), "app.restore")
+        menu.append(i18n.tr("About NitroSense"), "app.about")
+        self.menu_button.set_menu_model(menu)
+
+    def do(self, action, *args, success_message: str | None = None) -> bool:
         """Run a hardware action, save the state and report failures as a toast."""
         if self._loading:
             return False
         try:
-            action(*args)
+            result = action(*args)
         except Exception as e:  # report driver/firmware errors without crashing the UI
             self.toast(str(e))
             return False
         try:
             st.save(self.state)
         except OSError as e:
-            self.toast(f"No se pudo guardar la configuración: {e}")
+            self.toast(f"{i18n.tr('No se pudo guardar la configuración')}: {e}")
+            return False
+        if isinstance(result, list) and result:
+            self.toast("; ".join(str(error) for error in result))
+            return False
+        if success_message:
+            self.toast(success_message)
         return True
 
     def debounce(self, key: str, fn, delay: int = 350) -> None:
@@ -235,47 +248,48 @@ class NitroSenseWindow(Adw.ApplicationWindow):
 
     def _check_driver(self) -> None:
         if not self.hw.available:
-            self.banner.set_title("El driver nitrosense no está cargado. Ejecuta «sudo modprobe nitrosense».")
+            self.banner.set_title(i18n.tr("El driver nitrosense no está cargado. Ejecuta «sudo modprobe nitrosense»."))
             self.banner.set_revealed(True)
         elif not self.hw.writable():
-            self.banner.set_title("Modo solo lectura: añade tu usuario al grupo «nitrosense» y reinicia la sesión.")
+            self.banner.set_title(i18n.tr("Modo solo lectura: añade tu usuario al grupo «nitrosense» y reinicia la sesión."))
             self.banner.set_revealed(True)
 
     def _page(self, name: str, title: str, icon: str) -> Adw.PreferencesPage:
         page = Adw.PreferencesPage()
         self.stack.add_titled_with_icon(page, name, title, icon)
+        self.pages.append(page)
         return page
 
     # -- monitor -----------------------------------------------------------
 
     def _build_monitor(self) -> None:
-        page = self._page("monitor", "Monitor", "computer-symbolic")
+        page = self._page("monitor", i18n.tr("Monitor"), "computer-symbolic")
 
         group = Adw.PreferencesGroup(
-            title="Modo de funcionamiento",
-            description="Igual que NitroSense: ajusta el límite de potencia y la tabla de ventiladores del EC.",
+            title=i18n.tr("Modo de funcionamiento"),
+            description=i18n.tr("Igual que NitroSense: ajusta el límite de potencia y la tabla de ventiladores del EC."),
         )
         try:
             choices = self.hw.mode_choices() if self.hw.available else list(MODE_LABELS)
         except OSError:
             choices = list(MODE_LABELS)
         box, self.mode_buttons = toggle_group(
-            [(m, MODE_LABELS.get(m, m)) for m in choices], self._on_mode)
+            [(m, i18n.tr(MODE_LABELS.get(m, m))) for m in choices], self._on_mode)
         box.set_margin_top(6)
         group.add(box)
         page.add(group)
 
-        group = Adw.PreferencesGroup(title="Estado del sistema")
+        group = Adw.PreferencesGroup(title=i18n.tr("Estado del sistema"))
         flow = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, homogeneous=True,
                            min_children_per_line=2, max_children_per_line=3,
                            column_spacing=12, row_spacing=12)
         self.gauges = {
             "cpu_temp": Gauge("CPU", 100, "°C"),
             "gpu_temp": Gauge("GPU", 100, "°C"),
-            "sys_temp": Gauge("Sistema", 100, "°C"),
-            "cpu_fan": Gauge("Ventilador CPU", 7000, "RPM"),
-            "gpu_fan": Gauge("Ventilador GPU", 7000, "RPM"),
-            "cpu_load": Gauge("Uso de CPU", 100, "%"),
+            "sys_temp": Gauge(i18n.tr("Sistema"), 100, "°C"),
+            "cpu_fan": Gauge(i18n.tr("Ventilador CPU"), 7000, "RPM"),
+            "gpu_fan": Gauge(i18n.tr("Ventilador GPU"), 7000, "RPM"),
+            "cpu_load": Gauge(i18n.tr("Uso de CPU"), 100, "%"),
         }
         for gauge in self.gauges.values():
             frame = Gtk.Frame(child=gauge)
@@ -289,7 +303,8 @@ class NitroSenseWindow(Adw.ApplicationWindow):
         def apply():
             self.hw.set_mode(mode)
             self.state["operating_mode"] = mode
-        self.do(apply)
+        label = i18n.tr(MODE_LABELS.get(mode, mode))
+        self.do(apply, success_message=i18n.tr("Operating mode changed to {mode}", mode=label))
 
     def _refresh(self) -> bool:
         unit = self.state["temperature_unit"]
@@ -325,22 +340,23 @@ class NitroSenseWindow(Adw.ApplicationWindow):
     # -- fans ----------------------------------------------------------------
 
     def _build_fans(self) -> None:
-        page = self._page("fans", "Ventiladores", "weather-windy-symbolic")
+        page = self._page("fans", i18n.tr("Ventiladores"), "weather-windy-symbolic")
 
-        group = Adw.PreferencesGroup(title="Control de ventiladores")
-        box, self.fan_mode_buttons = toggle_group(list(FAN_MODE_LABELS.items()), self._on_fan_mode)
+        group = Adw.PreferencesGroup(title=i18n.tr("Control de ventiladores"))
+        fan_modes = [(mode, i18n.tr(label)) for mode, label in FAN_MODE_LABELS.items()]
+        box, self.fan_mode_buttons = toggle_group(fan_modes, self._on_fan_mode)
         box.set_margin_top(6)
         group.add(box)
         page.add(group)
 
         self.custom_group = Adw.PreferencesGroup(
-            title="Personalizado",
-            description="Velocidad fija para cada ventilador o control automático individual.",
+            title=i18n.tr("Personalizado"),
+            description=i18n.tr("Velocidad fija para cada ventilador o control automático individual."),
         )
         self.fan_rows = {}
         for fan in FANS:
-            auto = Adw.SwitchRow(title=f"Ventilador {fan.upper()} automático")
-            row, scale = scale_row(f"Velocidad {fan.upper()}", 0, 100, 1, "Porcentaje")
+            auto = Adw.SwitchRow(title=i18n.tr("Ventilador {fan} automático", fan=fan.upper()))
+            row, scale = scale_row(i18n.tr("Velocidad {fan}", fan=fan.upper()), 0, 100, 1, i18n.tr("Porcentaje"))
             for v in (0, 25, 50, 75, 100):
                 scale.add_mark(v, Gtk.PositionType.BOTTOM, None)
             auto.connect("notify::active", lambda *_, f=fan: self._on_fan_custom(f))
@@ -353,7 +369,7 @@ class NitroSenseWindow(Adw.ApplicationWindow):
         group = Adw.PreferencesGroup()
         self.coolboost = Adw.SwitchRow(
             title="CoolBoost",
-            subtitle="Aumenta la velocidad de los ventiladores en modo automático",
+            subtitle=i18n.tr("Aumenta la velocidad de los ventiladores en modo automático"),
         )
         self.coolboost.connect("notify::active", self._on_coolboost)
         group.add(self.coolboost)
@@ -370,7 +386,11 @@ class NitroSenseWindow(Adw.ApplicationWindow):
             return
         self.state["fan_mode"] = mode
         self._sync_fan_sensitivity()
-        self.do(st.apply_fans, self.hw, self.state)
+        label = i18n.tr(FAN_MODE_LABELS[mode])
+        self.do(
+            st.apply_fans, self.hw, self.state,
+            success_message=i18n.tr("Fan mode changed to {mode}", mode=label),
+        )
 
     def _on_fan_custom(self, fan: str) -> None:
         if self._loading:
@@ -390,21 +410,21 @@ class NitroSenseWindow(Adw.ApplicationWindow):
     # -- lighting ------------------------------------------------------------
 
     def _build_lighting(self) -> None:
-        page = self._page("lighting", "Iluminación", "keyboard-brightness-symbolic")
+        page = self._page("lighting", i18n.tr("Iluminación"), "keyboard-brightness-symbolic")
 
         group = Adw.PreferencesGroup(
-            title="Modo dinámico",
-            description="Animaciones por software que reaccionan al equipo. Sustituyen al efecto del "
-                        "teclado mientras estén activas.")
-        self.dynamic_row = Adw.ComboRow(title="Modo", model=Gtk.StringList.new([d[1] for d in DYNAMIC]))
+            title=i18n.tr("Modo dinámico"),
+            description=i18n.tr("Animaciones por software que reaccionan al equipo. Sustituyen al efecto del teclado mientras estén activas."))
+        dynamic_labels = [(mode, i18n.tr(label)) for mode, label in DYNAMIC]
+        self.dynamic_row = Adw.ComboRow(title=i18n.tr("Modo"), model=Gtk.StringList.new([d[1] for d in dynamic_labels]))
         self.dynamic_row.connect("notify::selected", lambda *_: self._on_dynamic())
         group.add(self.dynamic_row)
 
-        self.dyn_speed_row, self.dyn_speed = scale_row("Velocidad", 1, 9, 1)
+        self.dyn_speed_row, self.dyn_speed = scale_row(i18n.tr("Velocidad"), 1, 9, 1)
         self.dyn_speed.connect("value-changed", lambda *_: self.debounce("dyn", self._on_dynamic, 500))
         group.add(self.dyn_speed_row)
 
-        self.dyn_colors_row = Adw.ActionRow(title="Colores del degradado")
+        self.dyn_colors_row = Adw.ActionRow(title=i18n.tr("Colores del degradado"))
         self.dyn_colors = []
         for _ in range(2):
             button = Gtk.ColorDialogButton(dialog=Gtk.ColorDialog(with_alpha=False), valign=Gtk.Align.CENTER)
@@ -414,26 +434,28 @@ class NitroSenseWindow(Adw.ApplicationWindow):
         group.add(self.dyn_colors_row)
         page.add(group)
 
-        group = Adw.PreferencesGroup(title="Teclado RGB")
-        self.effect_row = Adw.ComboRow(title="Efecto", model=Gtk.StringList.new([e[1] for e in EFFECTS]))
+        group = Adw.PreferencesGroup(title=i18n.tr("Teclado RGB"))
+        effect_labels = [i18n.tr(e[1]) for e in EFFECTS]
+        self.effect_row = Adw.ComboRow(title=i18n.tr("Efecto"), model=Gtk.StringList.new(effect_labels))
         self.effect_row.connect("notify::selected", lambda *_: self._on_keyboard())
         group.add(self.effect_row)
 
-        row, self.brightness = scale_row("Brillo", 0, 100, 25)
+        row, self.brightness = scale_row(i18n.tr("Brillo"), 0, 100, 25)
         for v in (0, 25, 50, 75, 100):
             self.brightness.add_mark(v, Gtk.PositionType.BOTTOM, None)
         self.brightness.connect("value-changed", self._snap_brightness)
         group.add(row)
 
-        self.speed_row, self.speed = scale_row("Velocidad", 1, 9, 1)
+        self.speed_row, self.speed = scale_row(i18n.tr("Velocidad"), 1, 9, 1)
         self.speed.connect("value-changed", lambda *_: self.debounce("kb", self._on_keyboard))
         group.add(self.speed_row)
 
-        self.direction_row = Adw.ComboRow(title="Dirección", model=Gtk.StringList.new([d[1] for d in DIRECTIONS]))
+        direction_labels = [i18n.tr(d[1]) for d in DIRECTIONS]
+        self.direction_row = Adw.ComboRow(title=i18n.tr("Dirección"), model=Gtk.StringList.new(direction_labels))
         self.direction_row.connect("notify::selected", lambda *_: self._on_keyboard())
         group.add(self.direction_row)
 
-        self.color_row = Adw.ActionRow(title="Color del efecto")
+        self.color_row = Adw.ActionRow(title=i18n.tr("Color del efecto"))
         self.effect_color = Gtk.ColorDialogButton(dialog=Gtk.ColorDialog(with_alpha=False),
                                                   valign=Gtk.Align.CENTER)
         self.effect_color.connect("notify::rgba", lambda *_: self._on_keyboard())
@@ -442,7 +464,7 @@ class NitroSenseWindow(Adw.ApplicationWindow):
         page.add(group)
 
         self.zones_group = Adw.PreferencesGroup(
-            title="Zonas", description="Color de cada una de las 4 zonas (de izquierda a derecha).")
+            title=i18n.tr("Zonas"), description=i18n.tr("Color de cada una de las 4 zonas (de izquierda a derecha)."))
         zones = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, homogeneous=True,
                         margin_top=6, margin_bottom=6)
         self.zone_buttons = []
@@ -452,11 +474,11 @@ class NitroSenseWindow(Adw.ApplicationWindow):
             button.add_css_class("zone-button")
             button.connect("notify::rgba", lambda *_: self.debounce("zones", self._on_keyboard, 150))
             box.append(button)
-            box.append(Gtk.Label(label=f"Zona {i + 1}", css_classes=["dim-label", "caption"]))
+            box.append(Gtk.Label(label=i18n.tr("Zona {zone}", zone=i + 1), css_classes=["dim-label", "caption"]))
             zones.append(box)
             self.zone_buttons.append(button)
         self.zones_group.add(zones)
-        same_button = Gtk.Button(label="Color de la zona 1 en todas", valign=Gtk.Align.CENTER,
+        same_button = Gtk.Button(label=i18n.tr("Color de la zona 1 en todas"), valign=Gtk.Align.CENTER,
                                  css_classes=["flat"])
         same_button.connect("clicked", self._on_same_color)
         self.zones_group.set_header_suffix(same_button)
@@ -464,8 +486,8 @@ class NitroSenseWindow(Adw.ApplicationWindow):
 
         group = Adw.PreferencesGroup()
         self.kb_timeout = Adw.SwitchRow(
-            title="Apagar retroiluminación tras 30 s",
-            subtitle="Se apaga si no se usa el teclado; vuelve al pulsar una tecla",
+            title=i18n.tr("Apagar retroiluminación tras 30 s"),
+            subtitle=i18n.tr("Se apaga si no se usa el teclado; vuelve al pulsar una tecla"),
         )
         self.kb_timeout.connect("notify::active", self._on_kb_timeout)
         group.add(self.kb_timeout)
@@ -489,7 +511,7 @@ class NitroSenseWindow(Adw.ApplicationWindow):
         self.zones_group.set_visible(dynamic is None and effect == "static")
         self.dyn_speed_row.set_visible(dynamic in ("aurora", "ember"))
         self.dyn_colors_row.set_visible(dynamic == "aurora")
-        description = effects.MODES[dynamic][1] if dynamic else "Elige una animación para el teclado."
+        description = i18n.tr(effects.MODES[dynamic][1]) if dynamic else i18n.tr("Elige una animación para el teclado.")
         self.dynamic_row.set_subtitle(description)
 
     def _on_keyboard(self) -> None:
@@ -533,34 +555,42 @@ class NitroSenseWindow(Adw.ApplicationWindow):
     # -- settings ------------------------------------------------------------
 
     def _build_settings(self) -> None:
-        page = self._page("settings", "Ajustes", "emblem-system-symbolic")
+        page = self._page("settings", i18n.tr("Ajustes"), "emblem-system-symbolic")
 
-        group = Adw.PreferencesGroup(title="Teclado y pantalla")
+        group = Adw.PreferencesGroup(title=i18n.tr("Teclado y pantalla"))
         self.win_key = Adw.SwitchRow(
-            title="Teclas Windows y Menú",
-            subtitle="Desactívalas para que no interrumpan los juegos",
+            title=i18n.tr("Teclas Windows y Menú"),
+            subtitle=i18n.tr("Desactívalas para que no interrumpan los juegos"),
         )
         self.win_key.connect("notify::active", self._on_win_key)
         group.add(self.win_key)
 
         self.overdrive = Adw.SwitchRow(
-            title="LCD Overdrive",
-            subtitle="Reduce el tiempo de respuesta del panel (puede producir halos)",
+            title=i18n.tr("LCD Overdrive"),
+            subtitle=i18n.tr("Reduce el tiempo de respuesta del panel (puede producir halos)"),
         )
         self.overdrive.connect("notify::active", self._on_overdrive)
         group.add(self.overdrive)
         page.add(group)
 
-        group = Adw.PreferencesGroup(title="Preferencias")
-        self.unit_row = Adw.ComboRow(title="Unidad de temperatura",
-                                     model=Gtk.StringList.new(["Celsius (°C)", "Fahrenheit (°F)"]))
+        group = Adw.PreferencesGroup(title=i18n.tr("Preferencias"))
+        self.unit_row = Adw.ComboRow(title=i18n.tr("Unidad de temperatura"),
+                                     model=Gtk.StringList.new([
+                                         i18n.tr("Celsius (°C)"),
+                                         i18n.tr("Fahrenheit (°F)")
+                                     ]))
         self.unit_row.connect("notify::selected", self._on_unit)
         group.add(self.unit_row)
 
+        languages = [i18n.LANGUAGE_NAMES["en"], i18n.LANGUAGE_NAMES["es"]]
+        self.language_row = Adw.ComboRow(title=i18n.tr("Idioma"),
+                                         model=Gtk.StringList.new(languages))
+        self.language_row.connect("notify::selected", self._on_language)
+        group.add(self.language_row)
+
         info = Adw.ActionRow(
-            title="Restauración automática",
-            subtitle="Los ajustes se guardan y el servicio nitrosense-restore los aplica "
-                     "al arrancar y al volver de suspensión.",
+            title=i18n.tr("Restauración automática"),
+            subtitle=i18n.tr("Los ajustes se guardan y el servicio nitrosense-restore los aplica al arrancar y al volver de suspensión."),
         )
         group.add(info)
         page.add(group)
@@ -585,6 +615,29 @@ class NitroSenseWindow(Adw.ApplicationWindow):
             except OSError:
                 pass
             self._refresh()
+
+    def _on_language(self, row, _pspec) -> None:
+        if self._loading:
+            return
+        language = "en" if row.get_selected() == 0 else "es"
+        if language == i18n.current_language:
+            return
+        try:
+            i18n.save_language(language)
+        except OSError as e:
+            self.toast(f"{i18n.tr('No se pudo guardar la configuración')}: {e}")
+            return
+        i18n.set_language(language)
+        self._update_menu()
+        for page in self.pages:
+            self.stack.remove(page)
+        self.pages = []
+        self._build_monitor()
+        self._build_fans()
+        self._build_lighting()
+        self._build_settings()
+        self._check_driver()
+        self._load_from_state()
 
     # -- initial state ---------------------------------------------------------
 
@@ -636,6 +689,7 @@ class NitroSenseWindow(Adw.ApplicationWindow):
             self.win_key.set_active(hw_bool(self.hw.get_win_key, s["win_key"]))
             self.overdrive.set_active(hw_bool(self.hw.get_lcd_overdrive, bool(s["lcd_overdrive"])))
             self.unit_row.set_selected(1 if s["temperature_unit"] == "F" else 0)
+            self.language_row.set_selected(0 if i18n.current_language == "en" else 1)
         finally:
             self._loading = False
 
@@ -666,11 +720,11 @@ class NitroSenseApp(Adw.Application):
 
     def _on_restore(self, *_):
         errors = st.apply(self.window.hw, self.window.state)
-        self.window.toast("Ajustes aplicados" if not errors else errors[0])
+        self.window.toast(i18n.tr("Ajustes aplicados") if not errors else errors[0])
 
     def _on_about(self, *_):
         about = Adw.AboutDialog(
-            application_name="NitroSense para Linux",
+            application_name=i18n.tr("NitroSense para Linux"),
             application_icon=APP_ID,
             version=__version__,
             developer_name="Steban Martínez Gutiérrez (Sunshide.com)",
@@ -678,10 +732,9 @@ class NitroSenseApp(Adw.Application):
             copyright="© 2026 Steban Martínez Gutiérrez (Sunshide.com)",
             website="https://github.com/Sunshide12/Nitrosense-for-linux",
             issue_url="https://github.com/Sunshide12/Nitrosense-for-linux/issues",
-            comments="Control de ventiladores, modos de funcionamiento y teclado RGB para "
-                     "portátiles Acer Nitro, a partir de la ingeniería inversa de NitroSense.\n\n"
-                     "Proyecto independiente, sin relación con Acer. NitroSense es una marca "
-                     "de Acer Inc.",
+            comments=i18n.tr(
+                "Fan, operating mode and RGB keyboard control for Acer Nitro laptops, based on reverse engineering NitroSense.\n\nIndependent project, not affiliated with Acer. NitroSense is a trademark of Acer Inc."
+            ),
             license_type=Gtk.License.GPL_2_0,
         )
         about.present(self.window)
