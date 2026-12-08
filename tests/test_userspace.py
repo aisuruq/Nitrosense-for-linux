@@ -13,7 +13,7 @@ import tempfile
 import threading
 import time
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from types import SimpleNamespace
 from unittest import mock
 
@@ -167,6 +167,27 @@ class StateTest(FakeSysfsTest):
         self.assertEqual(s["keyboard"]["effect"], "static")   # default kept
         self.assertNotIn("bogus", s)
 
+    def test_null_fan_mode_overrides_migrate_and_preserve_auto_fans(self):
+        with open(self.state_file, "w") as f:
+            json.dump({
+                "fan_mode": "custom",
+                "fan_modes": None,
+                "fans": {
+                    "cpu": {"auto": True, "percent": 70},
+                    "gpu": {"auto": True, "percent": 30},
+                },
+            }, f)
+        loaded = st.load_validated()
+        self.assertIsNotNone(loaded)
+        self.assertEqual(loaded["fan_modes"], {"cpu": None, "gpu": None})
+        calls = []
+        with mock.patch.object(
+            self.hw, "set_fan",
+            side_effect=lambda fan, mode, *_: calls.append((fan, mode)),
+        ):
+            self.assertEqual(st.apply_fans(self.hw, loaded), [])
+        self.assertEqual(calls, [("cpu", "auto"), ("gpu", "auto")])
+
     def test_apply_everything(self):
         s = st.load()
         s.update(operating_mode="extreme", fan_mode="custom", coolboost=True, win_key=False)
@@ -183,6 +204,35 @@ class StateTest(FakeSysfsTest):
         self.assertEqual(read(self.generic, "coolboost"), "1")
         self.assertEqual(read(self.gaming, "win_key"), "0")
         self.assertEqual(read(self.gaming, "lcd_overdrive"), "0")   # None: untouched
+
+    def test_apply_sets_profile_before_both_fans(self):
+        state = st.load()
+        calls = []
+        with (
+            mock.patch.object(self.hw, "set_mode", side_effect=lambda mode: calls.append(("mode", mode))),
+            mock.patch.object(self.hw, "set_fan", side_effect=lambda fan, *args: calls.append(("fan", fan))),
+            mock.patch.object(self.hw, "set_coolboost"),
+            mock.patch.object(st, "apply_keyboard"),
+            mock.patch.object(self.hw, "set_kb_timeout"),
+            mock.patch.object(self.hw, "set_win_key"),
+        ):
+            self.assertEqual(st.apply(self.hw, state), [])
+        self.assertEqual(calls, [("mode", "default"), ("fan", "cpu"), ("fan", "gpu")])
+
+    def test_mode_failure_does_not_prevent_fan_or_other_settings(self):
+        state = st.load()
+        calls = []
+        with (
+            mock.patch.object(self.hw, "set_mode", side_effect=OSError("profile unavailable")),
+            mock.patch.object(self.hw, "set_fan", side_effect=lambda fan, *args: calls.append(fan)),
+            mock.patch.object(self.hw, "set_coolboost", side_effect=lambda _: calls.append("coolboost")),
+            mock.patch.object(st, "apply_keyboard", side_effect=lambda *_: calls.append("keyboard")),
+            mock.patch.object(self.hw, "set_kb_timeout"),
+            mock.patch.object(self.hw, "set_win_key"),
+        ):
+            errors = st.apply(self.hw, state)
+        self.assertTrue(any("operating mode: profile unavailable" in error for error in errors))
+        self.assertEqual(calls, ["cpu", "gpu", "coolboost", "keyboard"])
 
     def test_static_keyboard_apply_sets_zones_before_backlight_effect(self):
         state = st.load()
@@ -224,6 +274,29 @@ class StateTest(FakeSysfsTest):
         s = st.load()
         self.assertEqual(s, st.DEFAULTS)
 
+    def test_save_and_update_refuse_to_overwrite_corrupt_json(self):
+        corrupt = "{ invalid"
+        with open(self.state_file, "w") as f:
+            f.write(corrupt)
+
+        with self.assertRaisesRegex(ValueError, "damaged"):
+            st.save(st.load())
+        with self.assertRaisesRegex(ValueError, "damaged"):
+            st.update(lambda s: s.update(coolboost=True))
+
+        with open(self.state_file) as f:
+            self.assertEqual(f.read(), corrupt)
+
+    def test_update_refuses_invalid_existing_configuration(self):
+        with open(self.state_file, "w") as f:
+            json.dump({"operating_mode": "invalid"}, f)
+
+        with self.assertRaisesRegex(ValueError, "invalid"):
+            st.update(lambda s: s.update(coolboost=True))
+
+        saved = load_json(self.state_file)
+        self.assertEqual(saved["operating_mode"], "invalid")
+
     def test_save_rejects_invalid_configuration(self):
         s = st.load()
         s["fans"]["cpu"]["percent"] = 101
@@ -233,6 +306,9 @@ class StateTest(FakeSysfsTest):
     def test_save_permissions_are_group_writable(self):
         st.save(st.load())
         self.assertEqual(os.stat(self.state_file).st_mode & 0o777, 0o664)
+        lock = os.path.join(os.path.dirname(self.state_file), ".state.lock")
+        self.assertTrue(os.path.exists(lock))
+        self.assertEqual(os.stat(lock).st_mode & 0o777, 0o664)
 
     def test_apply_fans_reports_partial_errors(self):
         s = st.load()
@@ -278,6 +354,13 @@ class CliTest(FakeSysfsTest):
             code = cli.main(list(argv))
         return code, out.getvalue()
 
+    def run_cli_with_error(self, *argv):
+        out = io.StringIO()
+        err = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = cli.main(list(argv))
+        return code, out.getvalue(), err.getvalue()
+
     def test_status_json(self):
         code, out = self.run_cli("status", "--json")
         self.assertEqual(code, 0)
@@ -305,6 +388,156 @@ class CliTest(FakeSysfsTest):
         saved = load_json(self.state_file)
         self.assertEqual(saved["operating_mode"], "turbo")
         self.assertEqual(saved["fans"]["cpu"], {"auto": False, "percent": 60})
+        self.assertEqual(saved["fan_modes"], {"cpu": None, "gpu": None})
+
+    def test_custom_fan_cpu_only_changes_cpu(self):
+        st.save(st.load())
+        calls = []
+        original_set_fan = self.hw.set_fan
+
+        def set_fan(fan, mode, percent=None):
+            calls.append((fan, mode, percent))
+            original_set_fan(fan, mode, percent)
+
+        with (
+            mock.patch.object(cli, "Hardware", return_value=self.hw),
+            mock.patch.object(self.hw, "set_fan", side_effect=set_fan),
+        ):
+            code, _out, err = self.run_cli_with_error(
+                "fan", "custom", "--cpu", "55"
+            )
+
+        saved = st.load()
+        self.assertEqual(code, 0)
+        self.assertEqual(err, "")
+        self.assertEqual(calls, [("cpu", "custom", 55)])
+        self.assertEqual(saved["fans"]["cpu"], {"auto": False, "percent": 55})
+        self.assertEqual(saved["fans"]["gpu"], st.DEFAULTS["fans"]["gpu"])
+        self.assertEqual(saved["fan_modes"], {"cpu": "custom", "gpu": None})
+        self.assertEqual(saved["fan_mode"], "auto")
+
+    def test_custom_fan_gpu_only_changes_gpu(self):
+        st.save(st.load())
+        calls = []
+        original_set_fan = self.hw.set_fan
+
+        def set_fan(fan, mode, percent=None):
+            calls.append((fan, mode, percent))
+            original_set_fan(fan, mode, percent)
+
+        with (
+            mock.patch.object(cli, "Hardware", return_value=self.hw),
+            mock.patch.object(self.hw, "set_fan", side_effect=set_fan),
+        ):
+            code, _out, err = self.run_cli_with_error(
+                "fan", "custom", "--gpu", "65"
+            )
+
+        saved = st.load()
+        self.assertEqual(code, 0)
+        self.assertEqual(err, "")
+        self.assertEqual(calls, [("gpu", "custom", 65)])
+        self.assertEqual(saved["fans"]["gpu"], {"auto": False, "percent": 65})
+        self.assertEqual(saved["fans"]["cpu"], st.DEFAULTS["fans"]["cpu"])
+        self.assertEqual(saved["fan_modes"], {"cpu": None, "gpu": "custom"})
+        self.assertEqual(saved["fan_mode"], "auto")
+
+    def test_custom_fan_without_arguments_applies_saved_both_fans(self):
+        state = st.load()
+        state["fan_mode"] = "custom"
+        state["fan_modes"] = {"cpu": None, "gpu": None}
+        state["fans"]["cpu"] = {"auto": False, "percent": 60}
+        state["fans"]["gpu"] = {"auto": True, "percent": 30}
+        st.save(state)
+        calls = []
+        original_set_fan = self.hw.set_fan
+
+        def set_fan(fan, mode, percent=None):
+            calls.append((fan, mode, percent))
+            original_set_fan(fan, mode, percent)
+
+        with (
+            mock.patch.object(cli, "Hardware", return_value=self.hw),
+            mock.patch.object(self.hw, "set_fan", side_effect=set_fan),
+        ):
+            code, _out, err = self.run_cli_with_error("fan", "custom")
+
+        saved = st.load()
+        self.assertEqual(code, 0)
+        self.assertEqual(err, "")
+        self.assertEqual(calls, [
+            ("cpu", "custom", 60),
+            ("gpu", "auto", 30),
+        ])
+        self.assertEqual(saved["fan_mode"], "custom")
+        self.assertEqual(saved["fan_modes"], {"cpu": None, "gpu": None})
+
+    def test_fan_cli_saves_only_successful_cpu_when_gpu_fails(self):
+        st.save(st.load())
+        original_set_fan = self.hw.set_fan
+        calls = []
+
+        def set_fan(fan, mode, percent=None):
+            calls.append(fan)
+            if fan == "gpu":
+                raise OSError("GPU rejected mode")
+            original_set_fan(fan, mode, percent)
+
+        with mock.patch.object(cli, "Hardware", return_value=self.hw), \
+                mock.patch.object(self.hw, "set_fan", side_effect=set_fan):
+            code, _out, err = self.run_cli_with_error("fan", "custom", "--cpu", "90", "--gpu", "40")
+
+        saved = st.load()
+        self.assertEqual(code, 1)
+        self.assertIn("GPU fan", err)
+        self.assertEqual(calls, ["cpu", "gpu"])
+        self.assertEqual(saved["fans"]["cpu"], {"auto": False, "percent": 90})
+        self.assertEqual(saved["fans"]["gpu"], st.DEFAULTS["fans"]["gpu"])
+        self.assertEqual(saved["fan_mode"], "auto")
+        self.assertEqual(saved["fan_modes"], {"cpu": "custom", "gpu": None})
+        self.assertEqual(saved["operating_mode"], "default")
+
+    def test_fan_cli_saves_only_successful_gpu_when_cpu_fails(self):
+        st.save(st.load())
+        original_set_fan = self.hw.set_fan
+        calls = []
+
+        def set_fan(fan, mode, percent=None):
+            calls.append(fan)
+            if fan == "cpu":
+                raise OSError("CPU rejected mode")
+            original_set_fan(fan, mode, percent)
+
+        with mock.patch.object(cli, "Hardware", return_value=self.hw), \
+                mock.patch.object(self.hw, "set_fan", side_effect=set_fan):
+            code, _out, err = self.run_cli_with_error("fan", "max")
+
+        saved = st.load()
+        self.assertEqual(code, 1)
+        self.assertIn("CPU fan", err)
+        self.assertEqual(calls, ["cpu", "gpu"])
+        self.assertEqual(saved["fan_mode"], "auto")
+        self.assertEqual(saved["fan_modes"], {"cpu": None, "gpu": "max"})
+
+    def test_fan_cli_does_not_save_speed_when_pwm_write_fails(self):
+        original_set = self.hw._set
+
+        def fail_cpu_speed(base, name, value):
+            if name == "pwm1":
+                raise OSError("PWM speed rejected")
+            original_set(base, name, value)
+
+        with mock.patch.object(cli, "Hardware", return_value=self.hw), \
+                mock.patch.object(self.hw, "_set", side_effect=fail_cpu_speed):
+            code, _out, err = self.run_cli_with_error("fan", "custom", "--cpu", "80")
+
+        saved = st.load()
+        self.assertEqual(code, 1)
+        self.assertIn("PWM speed rejected", err)
+        self.assertEqual(saved["fans"]["cpu"], st.DEFAULTS["fans"]["cpu"])
+        self.assertIsNone(saved["fan_modes"]["cpu"])
+        self.assertEqual(saved["fan_mode"], "auto")
+
 
     def test_kb_and_toggles(self):
         self.assertEqual(self.run_cli("kb", "static", "--brightness", "50", "--zones", "ff0000", "00ff00")[0], 0)
@@ -323,6 +556,9 @@ class CliTest(FakeSysfsTest):
         for name in ("pwm1_enable", "pwm2_enable"):
             with open(os.path.join(self.hwmon, name), "w") as f:
                 f.write("2\n")
+        self.assertEqual(self.run_cli("restore")[0], 0)
+        self.assertEqual(read(self.hwmon, "pwm1_enable"), "0")
+        self.assertEqual(read(self.hwmon, "pwm2_enable"), "0")
         self.assertEqual(self.run_cli("restore")[0], 0)
         self.assertEqual(read(self.hwmon, "pwm1_enable"), "0")
         self.assertEqual(read(self.hwmon, "pwm2_enable"), "0")
@@ -638,7 +874,8 @@ class SystemFilesTest(unittest.TestCase):
             unit = f.read()
         self.assertIn("ConditionPathExists=/var/lib/nitrosense/state.json", unit)
         self.assertIn("After=systemd-udev-settle.service", unit)
-        self.assertIn("ExecStart=/usr/bin/nitrosense-ctl restore", unit)
+        self.assertIn("/run/nitrosense-restore.lock", unit)
+        self.assertIn("ExecStart=/usr/bin/flock", unit)
 
     def test_lights_unit_waits_for_driver_by_restarting_on_failure(self):
         root = os.path.dirname(os.path.dirname(__file__))
@@ -648,6 +885,17 @@ class SystemFilesTest(unittest.TestCase):
         self.assertNotIn("ConditionPathIsDirectory=/sys/bus/wmi/devices/", unit)
         self.assertIn("StartLimitIntervalSec=0", unit)
         self.assertIn("Restart=on-failure", unit)
+
+    def test_resume_hook_logs_restore_result_and_never_fails_resume(self):
+        root = os.path.dirname(os.path.dirname(__file__))
+        with open(os.path.join(root, "data/nitrosense-sleep")) as f:
+            hook = f.read()
+        self.assertIn('pre)', hook)
+        self.assertIn('post)', hook)
+        self.assertIn("NitroSense settings restored after resume", hook)
+        self.assertIn("NitroSense restore after resume failed", hook)
+        self.assertIn("logger -p user.err", hook)
+        self.assertIn("exit 0", hook)
 
 
 if __name__ == "__main__":

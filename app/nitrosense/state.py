@@ -24,6 +24,7 @@ SYSTEM_STATE = "/var/lib/nitrosense/state.json"
 DEFAULTS = {
     "operating_mode": "default",
     "fan_mode": "auto",                 # auto | max | custom
+    "fan_modes": {"cpu": None, "gpu": None},
     "fans": {
         "cpu": {"auto": False, "percent": 70},
         "gpu": {"auto": False, "percent": 30},
@@ -53,6 +54,8 @@ def _merge(base: dict, extra: dict) -> dict:
             out[key] = _merge(out[key], value)
         elif key in out:
             out[key] = value
+    if "fan_modes" in base and out.get("fan_modes") is None:
+        out["fan_modes"] = copy.deepcopy(DEFAULTS["fan_modes"])
     return out
 
 
@@ -67,12 +70,49 @@ def _locked(shared: bool = False) -> Iterator[None]:
     os.makedirs(directory, exist_ok=True)
     lock_path = os.path.join(directory, ".state.lock")
     fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o664)
+    os.fchmod(fd, 0o664)
     try:
         fcntl.flock(fd, fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
         yield
     finally:
         fcntl.flock(fd, fcntl.LOCK_UN)
         os.close(fd)
+
+
+def _atomic_write_json(state: dict) -> None:
+    os.makedirs(os.path.dirname(SYSTEM_STATE), exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(SYSTEM_STATE), prefix=".state-", text=True)
+    try:
+        try:
+            old = os.stat(SYSTEM_STATE)
+        except FileNotFoundError:
+            old = None
+        if old is not None:
+            try:
+                os.fchown(fd, old.st_uid, old.st_gid)
+            except PermissionError:
+                pass
+        os.fchmod(fd, 0o664)
+        with os.fdopen(fd, "w") as f:
+            fd = -1
+            json.dump(state, f, indent=2)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, SYSTEM_STATE)
+        directory_fd = os.open(os.path.dirname(SYSTEM_STATE), os.O_RDONLY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+    except Exception:
+        if fd != -1:
+            os.close(fd)
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+        raise
 
 
 def validate(state: dict) -> list[str]:
@@ -84,6 +124,16 @@ def validate(state: dict) -> list[str]:
         errors.append("operating_mode must be quiet, default, extreme or turbo")
     if state.get("fan_mode") not in {"auto", "max", "custom"}:
         errors.append("fan_mode must be auto, max or custom")
+    fan_modes = state.get("fan_modes")
+    if not isinstance(fan_modes, dict):
+        errors.append("fan_modes must be an object")
+    else:
+        for fan in FANS:
+            mode = fan_modes.get(fan)
+            if mode is not None and (
+                not isinstance(mode, str) or mode not in {"auto", "max", "custom"}
+            ):
+                errors.append(f"fan_modes.{fan} must be auto, max, custom or null")
     fans = state.get("fans")
     if not isinstance(fans, dict):
         errors.append("fans must be an object")
@@ -177,29 +227,21 @@ def save(state: dict) -> str:
     if errors:
         raise ValueError("; ".join(errors))
     with _locked():
-        path = state_path()
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".state-")
         try:
-            with os.fdopen(fd, "w") as f:
-                json.dump(merged, f, indent=2)
-                f.write("\n")
-                f.flush()
-                os.fsync(f.fileno())
-            os.chmod(tmp, 0o664)
-            os.replace(tmp, path)
-            directory_fd = os.open(os.path.dirname(path), os.O_RDONLY)
-            try:
-                os.fsync(directory_fd)
-            finally:
-                os.close(directory_fd)
-        except Exception:
-            try:
-                os.unlink(tmp)
-            except FileNotFoundError:
-                pass
-            raise
-    return path
+            with open(SYSTEM_STATE) as f:
+                existing = json.load(f)
+        except FileNotFoundError:
+            existing = None
+        except json.JSONDecodeError as e:
+            raise ValueError("existing configuration is damaged; refusing to overwrite it") from e
+        except OSError as e:
+            raise OSError(f"cannot read existing configuration: {e}") from e
+        if existing is not None:
+            existing_merged = _merge(DEFAULTS, existing if isinstance(existing, dict) else {})
+            if validate(existing_merged):
+                raise ValueError("existing configuration is invalid; refusing to overwrite it")
+        _atomic_write_json(merged)
+    return state_path()
 
 
 def update(mutator: Callable[[dict], None]) -> dict:
@@ -210,45 +252,37 @@ def update(mutator: Callable[[dict], None]) -> dict:
                 loaded = json.load(f)
         except FileNotFoundError:
             loaded = {}
-        except (OSError, json.JSONDecodeError):
-            loaded = {}
+        except json.JSONDecodeError as e:
+            raise ValueError("existing configuration is damaged; refusing to overwrite it") from e
+        except OSError as e:
+            raise OSError(f"cannot read existing configuration: {e}") from e
         state = _merge(DEFAULTS, loaded if isinstance(loaded, dict) else {})
         if validate(state):
+            if loaded:
+                raise ValueError("existing configuration is invalid; refusing to overwrite it")
             state = copy.deepcopy(DEFAULTS)
         mutator(state)
         merged = _merge(DEFAULTS, state)
         errors = validate(merged)
         if errors:
             raise ValueError("; ".join(errors))
-        os.makedirs(os.path.dirname(SYSTEM_STATE), exist_ok=True)
-        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(SYSTEM_STATE), prefix=".state-")
-        try:
-            with os.fdopen(fd, "w") as f:
-                json.dump(merged, f, indent=2)
-                f.write("\n")
-                f.flush()
-                os.fsync(f.fileno())
-            os.chmod(tmp, 0o664)
-            os.replace(tmp, SYSTEM_STATE)
-            directory_fd = os.open(os.path.dirname(SYSTEM_STATE), os.O_RDONLY)
-            try:
-                os.fsync(directory_fd)
-            finally:
-                os.close(directory_fd)
-        except Exception:
-            try:
-                os.unlink(tmp)
-            except FileNotFoundError:
-                pass
-            raise
+        _atomic_write_json(merged)
         return merged
 
 
 def apply_fans(hw: Hardware, state: dict) -> list[str]:
+    _, errors = apply_fans_with_results(hw, state)
+    return errors
+
+
+def apply_fans_with_results(
+    hw: Hardware, state: dict
+) -> tuple[dict[str, bool], list[str]]:
     errors = []
-    mode = state["fan_mode"]
+    successful = {}
     for fan in FANS:
         cfg = state["fans"][fan]
+        mode = state["fan_modes"].get(fan) or state["fan_mode"]
         try:
             if mode == "custom":
                 hw.set_fan(fan, "auto" if cfg["auto"] else "custom", cfg["percent"])
@@ -256,7 +290,9 @@ def apply_fans(hw: Hardware, state: dict) -> list[str]:
                 hw.set_fan(fan, mode)
         except Exception as e:
             errors.append(f"{fan.upper()} fan: {e}")
-    return errors
+        else:
+            successful[fan] = True
+    return successful, errors
 
 
 def apply_keyboard(hw: Hardware, state: dict) -> None:
@@ -276,8 +312,15 @@ def apply(hw: Hardware, state: dict) -> list[str]:
     if errors:
         return [f"invalid configuration: {e}" for e in errors]
     errors = []
+    try:
+        hw.set_mode(state["operating_mode"])
+    except Exception as e:
+        errors.append(f"operating mode: {e}")
+
+    fan_errors = apply_fans(hw, state)
+    errors.extend(f"fans: {error}" for error in fan_errors)
+
     steps = [
-        ("operating mode", lambda: hw.set_mode(state["operating_mode"])),
         ("CoolBoost", lambda: hw.set_coolboost(state["coolboost"])),
         ("keyboard", lambda: apply_keyboard(hw, state)),
         ("backlight timeout", lambda: hw.set_kb_timeout(state["keyboard"]["timeout"])),
@@ -286,8 +329,6 @@ def apply(hw: Hardware, state: dict) -> list[str]:
     if state.get("lcd_overdrive") is not None:
         steps.append(("LCD overdrive", lambda: hw.set_lcd_overdrive(state["lcd_overdrive"])))
 
-    fan_errors = apply_fans(hw, state)
-    errors.extend(f"fans: {error}" for error in fan_errors)
     for name, step in steps:
         try:
             step()

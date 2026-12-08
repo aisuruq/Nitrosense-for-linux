@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import math
 import sys
+import copy
 
 import gi
 
@@ -384,22 +385,59 @@ class NitroSenseWindow(Adw.ApplicationWindow):
     def _on_fan_mode(self, mode: str) -> None:
         if self._loading:
             return
+        previous_mode = self.state["fan_mode"]
+        previous_overrides = copy.deepcopy(self.state["fan_modes"])
         self.state["fan_mode"] = mode
+        self.state["fan_modes"] = {"cpu": None, "gpu": None}
         self._sync_fan_sensitivity()
         label = i18n.tr(FAN_MODE_LABELS[mode])
-        self.do(
-            st.apply_fans, self.hw, self.state,
-            success_message=i18n.tr("Fan mode changed to {mode}", mode=label),
-        )
+        successful, errors = st.apply_fans_with_results(self.hw, self.state)
+        if errors:
+            if not successful:
+                self.state["fan_mode"] = previous_mode
+                self.state["fan_modes"] = previous_overrides
+                self._loading = True
+                self.fan_mode_buttons[previous_mode].set_active(True)
+                self._loading = False
+            else:
+                self.state["fan_mode"] = previous_mode
+                self.state["fan_modes"] = {
+                    fan: mode if fan in successful else None
+                    for fan in FANS
+                }
+        try:
+            st.save(self.state)
+        except (OSError, ValueError) as e:
+            self.toast(f"{i18n.tr('No se pudo guardar la configuración')}: {e}")
+            return
+        if errors:
+            self.toast("; ".join(errors))
+            return
+        self.toast(i18n.tr("Fan mode changed to {mode}", mode=label))
 
     def _on_fan_custom(self, fan: str) -> None:
         if self._loading:
             return
         auto, _row, scale = self.fan_rows[fan]
+        previous = copy.deepcopy(self.state["fans"][fan])
         self.state["fans"][fan] = {"auto": auto.get_active(), "percent": int(scale.get_value())}
         self._sync_fan_sensitivity()
         if self.state["fan_mode"] == "custom":
-            self.do(st.apply_fans, self.hw, self.state)
+            successful, errors = st.apply_fans_with_results(self.hw, self.state)
+            if errors:
+                if fan not in successful:
+                    self.state["fans"][fan] = previous
+                    self._loading = True
+                    auto.set_active(previous["auto"])
+                    scale.set_value(previous["percent"])
+                    self._loading = False
+            try:
+                st.save(self.state)
+            except (OSError, ValueError) as e:
+                self.toast(f"{i18n.tr('No se pudo guardar la configuración')}: {e}")
+                return
+            if errors:
+                self.toast("; ".join(errors))
 
     def _on_coolboost(self, row, _pspec) -> None:
         def apply():

@@ -3,5 +3,17 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # systemd-sleep hook: the EC drops custom fan speeds and lighting on resume.
 case "$1" in
-    post) /usr/bin/nitrosense-ctl restore || true ;;
+    pre)
+        /usr/bin/logger -t nitrosense-sleep "NitroSense preparing for suspend" 2>/dev/null || true
+        ;;
+    post)
+        if /usr/bin/nitrosense-ctl restore; then
+            /usr/bin/logger -t nitrosense-sleep "NitroSense settings restored after resume" || true
+        else
+            status=$?
+            /usr/bin/logger -p user.err -t nitrosense-sleep \
+                "NitroSense restore after resume failed (exit status $status)" || true
+        fi
+        ;;
 esac
+exit 0

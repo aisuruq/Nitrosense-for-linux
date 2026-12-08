@@ -126,6 +126,7 @@ struct ns_gaming {
 	struct wmi_device *wdev;
 	u8 fan_behavior[ARRAY_SIZE(ns_fans)];
 	u8 fan_speed[ARRAY_SIZE(ns_fans)];	/* percent requested for custom mode */
+	bool fan_speed_valid[ARRAY_SIZE(ns_fans)];
 	u8 supported_modes;
 	int win_key;				/* -1 until written: firmware has no getter */
 };
@@ -246,12 +247,13 @@ static int ns_set_fan_behavior(struct ns_gaming *ns, int fan, u8 behavior)
 			  f->mask | ((u64)behavior << f->mode_shift), 8, NULL);
 	if (ret)
 		return ret;
-	ns->fan_behavior[fan] = behavior;
-
 	/* NitroSense always follows "custom" with the requested speed */
-	if (behavior == NS_FAN_CUSTOM)
+	if (behavior == NS_FAN_CUSTOM) {
 		ret = ns_call_int(ns->wdev, NS_SET_GAMING_FAN_SPEED,
 				  f->speed_index | (ns->fan_speed[fan] << 8), 8, NULL);
+		ns->fan_speed_valid[fan] = !ret;
+	}
+	ns->fan_behavior[fan] = behavior;
 	return ret;
 }
 
@@ -264,8 +266,13 @@ static int ns_set_fan_speed(struct ns_gaming *ns, int fan, u8 percent)
 	if (ns->fan_behavior[fan] == NS_FAN_CUSTOM)
 		ret = ns_call_int(ns->wdev, NS_SET_GAMING_FAN_SPEED,
 				  ns_fans[fan].speed_index | (percent << 8), 8, NULL);
-	if (!ret)
+	if (ret) {
+		ns->fan_speed_valid[fan] = false;
+	} else {
 		ns->fan_speed[fan] = percent;
+		if (ns->fan_behavior[fan] == NS_FAN_CUSTOM)
+			ns->fan_speed_valid[fan] = true;
+	}
 	return ret;
 }
 
@@ -314,6 +321,11 @@ static int ns_hwmon_read(struct device *dev, enum hwmon_sensor_types type, u32 a
 				*val = 2;
 			}
 		} else {
+			if (ns->fan_behavior[channel] == NS_FAN_CUSTOM &&
+			    !ns->fan_speed_valid[channel]) {
+				mutex_unlock(&ns_lock);
+				return -EIO;
+			}
 			if (ns->fan_behavior[channel] == NS_FAN_CUSTOM)
 				*val = DIV_ROUND_CLOSEST(ns->fan_speed[channel] * 255, 100);
 			else

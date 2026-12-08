@@ -132,23 +132,54 @@ def cmd_mode(hw: Hardware, args) -> int:
 
 
 def cmd_fan(hw: Hardware, args) -> int:
+    requested = st.load()
+    changed_fans = {}
+
+    if args.mode != "custom" and (args.cpu is not None or args.gpu is not None):
+        print("nitrosense-ctl: --cpu/--gpu доступны только в режиме fan custom", file=sys.stderr)
+        return 1
+
+    if args.mode == "custom" and (args.cpu is not None or args.gpu is not None):
+        target_fans = [
+            fan for fan in FANS
+            if getattr(args, fan) is not None
+        ]
+    else:
+        target_fans = list(FANS)
+
+    if args.mode == "custom":
+        for fan in target_fans:
+            value = getattr(args, fan)
+            if value == "auto":
+                requested["fans"][fan]["auto"] = True
+            elif value is not None:
+                requested["fans"][fan] = {"auto": False, "percent": value}
+
+    failed = False
+    for fan in target_fans:
+        cfg = requested["fans"][fan]
+        try:
+            if args.mode == "custom":
+                hw.set_fan(fan, "auto" if cfg["auto"] else "custom", cfg["percent"])
+            else:
+                hw.set_fan(fan, args.mode)
+        except Exception as error:
+            failed = True
+            print(f"nitrosense-ctl: {fan.upper()} fan: {error}", file=sys.stderr)
+        else:
+            changed_fans[fan] = cfg
+
     def mutate(state):
-        state["fan_mode"] = args.mode
-        if args.mode == "custom":
-            for fan in FANS:
-                value = getattr(args, fan)
-                if value == "auto":
-                    state["fans"][fan]["auto"] = True
-                elif value is not None:
-                    state["fans"][fan] = {"auto": False, "percent": value}
-    state = st.load()
-    mutate(state)
-    errors = st.apply_fans(hw, state)
-    if errors:
-        for error in errors:
-            print(f"nitrosense-ctl: {error}", file=sys.stderr)
-    st.update(mutate)
-    return 1 if errors else 0
+        for fan, cfg in changed_fans.items():
+            state["fans"][fan] = cfg
+            state["fan_modes"][fan] = args.mode
+        if not failed and len(changed_fans) == len(FANS):
+            state["fan_mode"] = args.mode
+            state["fan_modes"] = {"cpu": None, "gpu": None}
+
+    if changed_fans:
+        st.update(mutate)
+    return 1 if failed else 0
 
 
 def cmd_toggle(setter, key_path):
