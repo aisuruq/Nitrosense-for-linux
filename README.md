@@ -15,7 +15,7 @@
 </div>
 
 | Monitor | Fans |
-|:-:|:-:|
+|:-------:|:----:|
 | ![Monitor page](docs/screenshots/monitor.png) | ![Fans page](docs/screenshots/fans.png) |
 
 ## Features
@@ -28,7 +28,8 @@
 - Backlight timeout, Windows key lock, LCD Overdrive
 - Settings are restored at boot and after suspend
 
-> The app's interface is in **Spanish**. The command-line tool uses English commands.
+> The GUI supports **English and Spanish**; select the language in Settings. CLI commands
+> and diagnostics are in English.
 
 ## Tested on
 
@@ -61,6 +62,8 @@ sudo bash install.sh
 - **Log out and back in**, then open **NitroSense** from your app menu.
 
 To uninstall: `sudo bash uninstall.sh` (add `--purge` to also delete saved settings).
+The configuration is stored only at `/var/lib/nitrosense/state.json`; a normal
+uninstall keeps it for a later reinstallation.
 
 ## Usage
 

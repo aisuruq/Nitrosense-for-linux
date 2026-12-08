@@ -111,7 +111,7 @@ class Hardware:
     def require(self) -> None:
         if not self.available:
             raise DriverMissing(
-                "El driver 'nitrosense' no está cargado. Ejecuta: sudo modprobe nitrosense"
+                "The 'nitrosense' driver is not loaded. Run: sudo modprobe nitrosense"
             )
 
     def writable(self) -> bool:
@@ -123,20 +123,20 @@ class Hardware:
 
     def _get(self, base: str | None, name: str) -> str:
         if base is None:
-            raise DriverMissing("Función no disponible: falta el dispositivo WMI")
+            raise DriverMissing("Function unavailable: WMI device is missing")
         return _read(os.path.join(base, name))
 
     def _set(self, base: str | None, name: str, value) -> None:
         if base is None:
-            raise DriverMissing("Función no disponible: falta el dispositivo WMI")
+            raise DriverMissing("Function unavailable: WMI device is missing")
         path = os.path.join(base, name)
         try:
             with open(path, "w") as f:
                 f.write(f"{value}\n")
         except PermissionError as e:
             raise NoPermission(
-                f"Sin permiso para escribir {path}. Añade tu usuario al grupo "
-                "'nitrosense' (sudo usermod -aG nitrosense $USER) y vuelve a iniciar sesión."
+                f"No permission to write {path}. Add your user to the "
+                "'nitrosense' group (sudo usermod -aG nitrosense $USER) and log in again."
             ) from e
 
     # -- monitoring ----------------------------------------------------------
@@ -179,19 +179,26 @@ class Hardware:
         self.require()
         n = FANS.index(fan) + 1
         enable = int(self._get(self.hwmon, f"pwm{n}_enable"))
+        mode = _MODE_FOR_ENABLE.get(enable, "auto")
+        if mode != "custom":
+            return FanState(mode, 0)
         pwm = int(self._get(self.hwmon, f"pwm{n}"))
-        return FanState(_MODE_FOR_ENABLE.get(enable, "auto"), round(pwm * 100 / 255))
+        return FanState(mode, round(pwm * 100 / 255))
 
     def set_fan(self, fan: str, mode: str, percent: int | None = None) -> None:
         """Same sequence as NitroSense set_single_custom_fan_state()."""
         self.require()
         if mode not in FAN_MODES:
-            raise ValueError(f"modo de ventilador no válido: {mode}")
+            raise ValueError(f"invalid fan mode: {mode}")
+        if mode == "custom":
+            if isinstance(percent, bool) or not isinstance(percent, int) or not 0 <= percent <= 100:
+                raise ValueError("custom percentage must be an integer from 0 to 100")
         n = FANS.index(fan) + 1
-        if percent is not None:
-            percent = max(0, min(100, int(percent)))
+        if mode == "custom":
+            self._set(self.hwmon, f"pwm{n}_enable", _ENABLE_FOR_MODE[mode])
             self._set(self.hwmon, f"pwm{n}", round(percent * 255 / 100))
-        self._set(self.hwmon, f"pwm{n}_enable", _ENABLE_FOR_MODE[mode])
+        else:
+            self._set(self.hwmon, f"pwm{n}_enable", _ENABLE_FOR_MODE[mode])
 
     # -- CoolBoost / misc ---------------------------------------------------
 
@@ -239,7 +246,7 @@ class Hardware:
         """Write the effect word exactly as LightingDynamicUI.Set_Dynamic_Keyboard()."""
         self.require()
         if effect not in KB_EFFECTS:
-            raise ValueError(f"efecto no válido: {effect}")
+            raise ValueError(f"invalid effect: {effect}")
         if effect == "static":
             speed, direction, color = 0, 0, "000000"
         else:

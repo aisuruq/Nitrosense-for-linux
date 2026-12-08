@@ -16,10 +16,10 @@ ZONES = 4
 
 # mode id -> (label, one-line description); the GUI and the CLI both read this.
 MODES = {
-    "thermal": ("Termómetro", "Izquierda = CPU, derecha = GPU: del azul al rojo según la temperatura"),
-    "aurora": ("Aurora", "Degradado fluido entre dos colores"),
-    "load": ("Carga de CPU", "Barra que se llena según el uso del procesador"),
-    "ember": ("Brasas", "Parpadeo de fuego en tonos cálidos"),
+    "thermal": ("Thermal", "Left = CPU, right = GPU: blue to red based on temperature"),
+    "aurora": ("Aurora", "Smooth gradient between two colours"),
+    "load": ("CPU load", "Bar fills according to processor usage"),
+    "ember": ("Ember", "Flickering warm-toned fire effect"),
 }
 
 # temperature (°C) -> colour stops for the thermal mode

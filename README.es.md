@@ -28,6 +28,9 @@
 - Apagado de la retroiluminación, bloqueo de la tecla Windows, LCD Overdrive
 - Los ajustes se reaplican al arrancar y al volver de la suspensión
 
+La interfaz gráfica está disponible en **inglés y español**; el idioma se elige en Ajustes.
+Los comandos y diagnósticos de la CLI están en inglés.
+
 ## Probado en
 
 | Portátil | Estado |
@@ -59,6 +62,8 @@ sudo bash install.sh
 - **Cierra sesión y vuelve a entrar**, y abre **NitroSense** desde el menú de aplicaciones.
 
 Para desinstalar: `sudo bash uninstall.sh` (con `--purge` borra también los ajustes).
+La configuración se guarda exclusivamente en `/var/lib/nitrosense/state.json`; una
+desinstalación normal la conserva para una reinstalación posterior.
 
 ## Uso
 

@@ -61,6 +61,7 @@ Cada parámetro se pasa como buffer little-endian del tamaño de su tipo MOF
 | Id | Método | Entrada | Implementación ACPI |
 |---:|--------|---------|---------------------|
 | 1  | SetGamingProfile | u64 | SMI |
+| 2  | SetGamingLED | u64 | no confirmado |
 | 3  | GetGamingProfile | u32 | SMI |
 | 5  | GetGamingSysInfo | u32 | EC (`GGSI`) |
 | 6  | SetGamingRgbKb | u32 | EC `KBnR/G/B` |
@@ -141,6 +142,13 @@ los bytes 8-15 repiten los 0-7 y el byte 9 vale 1; el ACPI solo lee hasta el byt
 
 **Color estático por zona** — `SetGamingRgbKb(zona | R << 8 | G << 16 | B << 24)`, zona
 como máscara 1, 2, 4, 8. Lectura con `GetGamingRgbKb(zona)`.
+
+**Activación de las zonas** — las implementaciones Linux para AN515-57 reportan que, antes de
+aplicar el teclado, hace falta leer `GetGamingSysInfo(0)` y llamar
+`SetGamingLED(0x08 | 0x0F << 40)` para habilitar las cuatro zonas. El orden estático usado aquí
+es: habilitar zonas, escribir los cuatro colores y finalmente seleccionar el efecto estático.
+La evidencia disponible corresponde a BIOS V1.22; en el equipo con BIOS V1.17 sigue siendo
+una hipótesis hasta verificar el resultado físico.
 
 **Calibración**: NitroSense multiplica cada color por `zone_kb_adjust = {0.8, 1.0, 1.0}`
 (rojo al 80 %) antes de enviarlo.

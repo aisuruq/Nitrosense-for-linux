@@ -2,12 +2,18 @@
 # SPDX-FileCopyrightText: 2026 Steban Martínez Gutiérrez (Sunshide.com)
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Desinstala NitroSense para Linux.
-set -uo pipefail
+set -euo pipefail
 
 [[ $EUID -eq 0 ]] || { echo "Ejecuta con sudo: sudo ./uninstall.sh" >&2; exit 1; }
 
-modprobe -r nitrosense 2>/dev/null
-dkms remove -m nitrosense --all 2>/dev/null
+if [[ -n "${SUDO_USER:-}" ]]; then
+    sudo_user_home="$(getent passwd "$SUDO_USER" | cut -d: -f6)"
+    rm -f "$sudo_user_home/.config/systemd/user/default.target.wants/nitrosense-lights.service"
+    systemctl --user --machine="$SUDO_USER@.host" disable --now nitrosense-lights.service 2>/dev/null || true
+fi
+systemctl stop nitrosense-restore.service 2>/dev/null || true
+modprobe -r nitrosense 2>/dev/null || true
+dkms remove -m nitrosense --all 2>/dev/null || true
 rm -rf /usr/src/nitrosense-* /usr/share/nitrosense /usr/libexec/nitrosense
 rm -f /usr/bin/nitrosense /usr/bin/nitrosense-ctl \
       /usr/share/applications/io.github.nitrosense.Linux.desktop \
@@ -17,11 +23,6 @@ rm -f /usr/bin/nitrosense /usr/bin/nitrosense-ctl \
       /usr/lib/systemd/system-sleep/nitrosense \
       /usr/lib/systemd/user/nitrosense-lights.service \
       /etc/modules-load.d/nitrosense.conf
-# the dynamic-lighting user service is enabled per user: drop the autostart link and stop the loop
-if [[ -n "${SUDO_USER:-}" ]]; then
-    rm -f "$(getent passwd "$SUDO_USER" | cut -d: -f6)/.config/systemd/user/default.target.wants/nitrosense-lights.service"
-fi
-pkill -f 'nitrosense-ctl light run' 2>/dev/null
 systemctl daemon-reload
 udevadm control --reload
 
