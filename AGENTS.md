@@ -122,7 +122,11 @@ Under `/sys/bus/wmi/devices/7A4DDFE7-…/` (AcerGamingFunction):
 | `kb_zone1`…`kb_zone4` | rw | `RRGGBB` (static colour of a zone) |
 | `win_key` | rw | `0` / `1`; reads `unknown` until written (firmware has no getter) |
 | `lcd_overdrive` | rw | `0` / `1` |
-| `hwmon/hwmonN/` (name `nitrosense`) | | `temp1..3_input` (CPU, GPU, system, m°C), `fan1..2_input` (RPM), `pwm1..2` (0-255), `pwm1..2_enable` (0 = full speed, 1 = manual, 2 = automatic) |
+| `hwmon/hwmonN/` (name `nitrosense`) | | `temp1_input` (CPU) and `temp3_input` (system, m°C); `fan1..2_input` (RPM), `pwm1..2` (0-255), `pwm1..2_enable` (0 = full speed, 1 = manual, 2 = automatic) |
+
+NVIDIA GPU Core temperature is read in userspace through NVML; NVIDIA VRAM temperature
+comes from the ACPI thermal zone `SEN3`. The unreliable WMI `SKTC` reading is not exposed
+as an NVIDIA temperature, and no Intel GPU temperature is inferred from CPU sensors.
 
 Under `/sys/bus/wmi/devices/61EF69EA-…/` (APGeAction): `coolboost` (rw, 0/1) and
 `kb_timeout` (rw, 0/1). Module parameter `bk_hotkey` (default 132) is the NitroSense

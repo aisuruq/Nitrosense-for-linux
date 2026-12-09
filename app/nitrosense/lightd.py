@@ -70,7 +70,7 @@ def run(hw: Hardware, fps: int = FPS, max_seconds: float | None = None) -> int:
     last_full = 0.0
     base_pending = False
     brightness = 100
-    target = {"cpu_temp": None, "gpu_temp": None, "cpu_load": 0.0}
+    target = {"cpu_temp": None, "gpu_core_temp": None, "cpu_load": 0.0}
     start = time.monotonic()
 
     while not stop["now"]:
@@ -95,12 +95,12 @@ def run(hw: Hardware, fps: int = FPS, max_seconds: float | None = None) -> int:
             last_sensors = t
             try:
                 s = hw.sensors()
-                target["cpu_temp"], target["gpu_temp"] = s.cpu_temp, s.gpu_temp
+                target["cpu_temp"], target["gpu_core_temp"] = s.cpu_temp, s.gpu_core_temp
             except (OSError, DriverMissing):
                 pass
             target["cpu_load"] = cpu_load.read()
         ctx.cpu_temp = _ease(ctx.cpu_temp, target["cpu_temp"])
-        ctx.gpu_temp = _ease(ctx.gpu_temp, target["gpu_temp"])
+        ctx.gpu_core_temp = _ease(ctx.gpu_core_temp, target["gpu_core_temp"])
         ctx.cpu_load = _ease(ctx.cpu_load, target["cpu_load"]) or 0.0
 
         colors = effects.render(mode, t, ctx)

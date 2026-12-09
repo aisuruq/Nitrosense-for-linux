@@ -286,7 +286,7 @@ class NitroSenseWindow(Adw.ApplicationWindow):
                            column_spacing=12, row_spacing=12)
         self.gauges = {
             "cpu_temp": Gauge("CPU", 100, "°C"),
-            "gpu_temp": Gauge("GPU", 100, "°C"),
+            "gpu_core_temp": Gauge(i18n.tr("NVIDIA GPU Core"), 100, "°C"),
             "sys_temp": Gauge(i18n.tr("Sistema"), 100, "°C"),
             "cpu_fan": Gauge(i18n.tr("Ventilador CPU"), 7000, "RPM"),
             "gpu_fan": Gauge(i18n.tr("Ventilador GPU"), 7000, "RPM"),
@@ -311,13 +311,11 @@ class NitroSenseWindow(Adw.ApplicationWindow):
         unit = self.state["temperature_unit"]
         load = self.cpu_usage.read()
         self.gauges["cpu_load"].update(load)
-        if not self.hw.available:
-            return GLib.SOURCE_CONTINUE
         try:
             s = self.hw.sensors()
-        except OSError:
+        except (OSError, ValueError):
             return GLib.SOURCE_CONTINUE
-        for key in ("cpu_temp", "gpu_temp", "sys_temp"):
+        for key in ("cpu_temp", "gpu_core_temp", "sys_temp"):
             value = getattr(s, key)
             gauge = self.gauges[key]
             gauge.unit = "°F" if unit == "F" else "°C"

@@ -5,6 +5,7 @@
 Run: python3 -m unittest discover -s tests -v
 """
 import io
+import ctypes
 import json
 import os
 import signal
@@ -19,7 +20,7 @@ from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "app"))
 
-from nitrosense import cli, effects, i18n, lightd, state as st  # noqa: E402
+from nitrosense import cli, effects, hw, i18n, lightd, state as st  # noqa: E402
 from nitrosense.hw import GAMING_GUID, GENERIC_GUID, Hardware, calibrate  # noqa: E402
 
 GAMING_FILES = {
@@ -32,7 +33,7 @@ GAMING_FILES = {
 }
 HWMON_FILES = {
     "name": "nitrosense",
-    "temp1_input": "45000", "temp2_input": "55000", "temp3_input": "32000",
+    "temp1_input": "45000", "temp3_input": "32000",
     "fan1_input": "2200", "fan2_input": "2100",
     "pwm1": "128", "pwm1_enable": "2", "pwm2": "128", "pwm2_enable": "2",
 }
@@ -48,6 +49,17 @@ def make_tree(root):
         for name, value in files.items():
             with open(os.path.join(base, name), "w") as f:
                 f.write(value + "\n")
+    thermal = os.path.join(root, "class/thermal")
+    for zone, sensor_type, temperature in (
+        ("thermal_zone1", "x86_pkg_temp", "44000"),
+        ("thermal_zone7", "SEN3", "81000"),
+    ):
+        zone_path = os.path.join(thermal, zone)
+        os.makedirs(zone_path, exist_ok=True)
+        with open(os.path.join(zone_path, "type"), "w") as f:
+            f.write(sensor_type + "\n")
+        with open(os.path.join(zone_path, "temp"), "w") as f:
+            f.write(temperature + "\n")
     return gaming, generic, hwmon
 
 
@@ -88,13 +100,85 @@ class HardwareTest(FakeSysfsTest):
     def test_missing_driver(self):
         hw = Hardware(os.path.join(self.tmp.name, "empty"))
         self.assertFalse(hw.available)
-        with self.assertRaises(Exception):
-            hw.sensors()
+        with mock.patch("nitrosense.hw._read_nvml_gpu_temperature", return_value=None):
+            sensors = hw.sensors()
+        self.assertIsNone(sensors.cpu_temp)
+        self.assertIsNone(sensors.gpu_core_temp)
+        self.assertIsNone(sensors.gpu_vram_temp)
+
+    def test_external_temperature_sources_work_without_nitrosense_driver(self):
+        sysfs = os.path.join(self.tmp.name, "external-sensors")
+        zone = os.path.join(sysfs, "class/thermal/thermal_zone2")
+        os.makedirs(zone)
+        with open(os.path.join(zone, "type"), "w") as f:
+            f.write("SEN3\n")
+        with open(os.path.join(zone, "temp"), "w") as f:
+            f.write("81000\n")
+        hw_without_driver = Hardware(sysfs)
+        with mock.patch("nitrosense.hw._read_nvml_gpu_temperature", return_value=52.0):
+            sensors = hw_without_driver.sensors()
+        self.assertFalse(hw_without_driver.available)
+        self.assertIsNone(sensors.cpu_temp)
+        self.assertEqual((sensors.gpu_core_temp, sensors.gpu_vram_temp), (52.0, 81.0))
 
     def test_sensors(self):
-        s = self.hw.sensors()
-        self.assertEqual((s.cpu_temp, s.gpu_temp, s.sys_temp), (45.0, 55.0, 32.0))
+        with mock.patch("nitrosense.hw._read_nvml_gpu_temperature", return_value=50.0):
+            s = self.hw.sensors()
+        self.assertEqual((s.cpu_temp, s.gpu_core_temp, s.gpu_vram_temp, s.sys_temp),
+                         (45.0, 50.0, 81.0, 32.0))
         self.assertEqual((s.cpu_fan, s.gpu_fan), (2200, 2100))
+
+    def test_sensors_keep_cpu_and_vram_when_nvml_is_unavailable(self):
+        with mock.patch("nitrosense.hw._read_nvml_gpu_temperature", return_value=None):
+            sensors = self.hw.sensors()
+        self.assertEqual(sensors.cpu_temp, 45.0)
+        self.assertIsNone(sensors.gpu_core_temp)
+        self.assertEqual(sensors.gpu_vram_temp, 81.0)
+        self.assertEqual(sensors.sys_temp, 32.0)
+        self.assertEqual((sensors.cpu_fan, sensors.gpu_fan), (2200, 2100))
+
+    def test_vram_temperature_uses_sen3_and_ignores_zero(self):
+        with open(os.path.join(self.sysfs, "class/thermal/thermal_zone7/temp"), "w") as f:
+            f.write("0\n")
+        self.assertIsNone(self.hw._read_gpu_vram_temperature())
+
+    def test_nvml_temperature_returns_none_when_library_is_missing(self):
+        with mock.patch("nitrosense.hw.ctypes.util.find_library", return_value=None), \
+                mock.patch("nitrosense.hw.ctypes.CDLL", side_effect=OSError("missing")):
+            self.assertIsNone(hw._read_nvml_gpu_temperature())
+
+    def test_nvml_temperature_uses_pci_id_and_rejects_zero(self):
+        def fake_nvml(temperature, read_status=0):
+            library = mock.Mock()
+            library.nvmlInit_v2.return_value = 0
+
+            def get_handle(bus_id, device_out):
+                ctypes.cast(device_out, ctypes.POINTER(ctypes.c_void_p))[0] = ctypes.c_void_p(1)
+                return 0
+
+            def get_temperature(_device, sensor, temperature_out):
+                self.assertEqual(sensor, hw.NVML_TEMPERATURE_GPU)
+                ctypes.cast(temperature_out, ctypes.POINTER(ctypes.c_uint))[0] = temperature
+                return read_status
+
+            library.nvmlDeviceGetHandleByPciBusId_v2.side_effect = get_handle
+            library.nvmlDeviceGetTemperature.side_effect = get_temperature
+            return library
+
+        library = fake_nvml(52)
+        with mock.patch("nitrosense.hw.ctypes.util.find_library", return_value="libnvidia-ml.so"), \
+                mock.patch("nitrosense.hw.ctypes.CDLL", return_value=library):
+            self.assertEqual(hw._read_nvml_gpu_temperature(), 52.0)
+        self.assertEqual(library.nvmlDeviceGetHandleByPciBusId_v2.call_args.args[0],
+                         b"00000000:01:00.0")
+        library = fake_nvml(0)
+        with mock.patch("nitrosense.hw.ctypes.util.find_library", return_value="libnvidia-ml.so"), \
+                mock.patch("nitrosense.hw.ctypes.CDLL", return_value=library):
+            self.assertIsNone(hw._read_nvml_gpu_temperature())
+        library = fake_nvml(52, read_status=1)
+        with mock.patch("nitrosense.hw.ctypes.util.find_library", return_value="libnvidia-ml.so"), \
+                mock.patch("nitrosense.hw.ctypes.CDLL", return_value=library):
+            self.assertIsNone(hw._read_nvml_gpu_temperature())
 
     def test_fan_custom_writes_speed_before_mode(self):
         self.hw.set_fan("gpu", "custom", 30)
@@ -362,21 +446,29 @@ class CliTest(FakeSysfsTest):
         return code, out.getvalue(), err.getvalue()
 
     def test_status_json(self):
-        code, out = self.run_cli("status", "--json")
+        with mock.patch("nitrosense.hw._read_nvml_gpu_temperature", return_value=52.0):
+            code, out = self.run_cli("status", "--json")
         self.assertEqual(code, 0)
         data = json.loads(out)
         self.assertTrue(data["available"])
         self.assertIn("state_file", data)
         self.assertEqual(data["errors"], [])
         self.assertEqual(data["cpu_temp"], 45.0)
+        self.assertEqual(data["gpu_temperature"], 52.0)
+        self.assertEqual(data["vram_temperature"], 81.0)
+        self.assertEqual(data["gpu_temp"], data["gpu_temperature"])
         self.assertEqual(data["operating_modes"], ["quiet", "default", "extreme", "turbo"])
         self.assertEqual(data["fans"]["cpu"]["mode"], "auto")
         self.assertEqual(data["keyboard"]["zones"], ["000000"] * 4)
 
     def test_status_text(self):
-        code, out = self.run_cli("status")
+        with mock.patch("nitrosense.hw._read_nvml_gpu_temperature", return_value=52.0):
+            code, out = self.run_cli("status")
         self.assertEqual(code, 0)
         self.assertIn("45 °C", out)
+        self.assertIn("GPU Core", out)
+        self.assertIn("GPU VRAM", out)
+        self.assertIn("52 °C", out)
 
     def test_mode_and_fan(self):
         self.assertEqual(self.run_cli("mode", "turbo")[0], 0)
@@ -632,7 +724,7 @@ def channels(color):
 
 class EffectsTest(unittest.TestCase):
     def test_every_mode_renders_four_colours(self):
-        ctx = effects.Context(cpu_temp=55, gpu_temp=65, cpu_load=0.4)
+        ctx = effects.Context(cpu_temp=55, gpu_core_temp=65, cpu_load=0.4)
         for mode in effects.MODES:
             for t in (0.0, 1.3, 77.7):
                 colors = effects.render(mode, t, ctx)
@@ -648,21 +740,21 @@ class EffectsTest(unittest.TestCase):
         self.assertAlmostEqual(g, (0x40 + 0xD0) / 2)
 
     def test_thermal_cpu_cold_gpu_hot(self):
-        colors = effects.render("thermal", 0, effects.Context(cpu_temp=35, gpu_temp=80))
+        colors = effects.render("thermal", 0, effects.Context(cpu_temp=35, gpu_core_temp=80))
         left, right = channels(colors[0]), channels(colors[3])
         self.assertGreater(left[2], left[0])        # cold side is bluish
         self.assertGreater(right[0], right[2])      # hot side is reddish
         self.assertEqual(len(set(colors)), 4)       # a smooth ramp, not two blocks
 
     def test_thermal_sleeping_gpu_falls_back_to_cpu(self):
-        colors = effects.render("thermal", 0, effects.Context(cpu_temp=60, gpu_temp=0))
+        colors = effects.render("thermal", 0, effects.Context(cpu_temp=60, gpu_core_temp=0))
         self.assertEqual(len(set(colors)), 1)
         self.assertEqual(effects.render("thermal", 0, effects.Context()), ["282828"] * 4)
 
     def test_thermal_pulses_only_when_hot(self):
-        hot = effects.Context(cpu_temp=92, gpu_temp=92)
+        hot = effects.Context(cpu_temp=92, gpu_core_temp=92)
         self.assertNotEqual(effects.render("thermal", 0.05, hot), effects.render("thermal", 0.4, hot))
-        warm = effects.Context(cpu_temp=60, gpu_temp=60)
+        warm = effects.Context(cpu_temp=60, gpu_core_temp=60)
         self.assertEqual(effects.render("thermal", 0.05, warm), effects.render("thermal", 0.4, warm))
 
     def test_load_bar_fills_zone_by_zone(self):

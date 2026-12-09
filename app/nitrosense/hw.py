@@ -7,13 +7,16 @@ Layout created by kernel/nitrosense.c:
   /sys/bus/wmi/devices/7A4DDFE7-.../            AcerGamingFunction
       operating_mode, operating_mode_choices
       kb_backlight, kb_zone1..4, win_key, lcd_overdrive
-      hwmon/hwmonN/  temp1-3_input, fan1-2_input, pwm1-2, pwm1-2_enable
+      hwmon/hwmonN/  temp1_input (CPU), temp3_input (system), fan1-2_input,
+                     pwm1-2, pwm1-2_enable
   /sys/bus/wmi/devices/61EF69EA-.../            APGeAction
       coolboost, kb_timeout
 """
 
 from __future__ import annotations
 
+import ctypes
+import ctypes.util
 import glob
 import os
 from dataclasses import dataclass
@@ -40,6 +43,8 @@ KB_EFFECT_NAMES = {v: k for k, v in KB_EFFECTS.items()}
 KB_EFFECTS_WITH_COLOR = {"breathing", "shifting", "zoom", "wave"}
 KB_EFFECTS_WITH_DIRECTION = {"wave", "shifting"}
 KB_DIRECTIONS = {"right-to-left": 1, "left-to-right": 2}
+NVIDIA_GPU_PCI_BUS_ID = b"00000000:01:00.0"
+NVML_TEMPERATURE_GPU = 0
 
 # NitroSense zone_kb_adjust: the red LEDs are calibrated down to 80 %
 _COLOR_ADJUST = (0.8, 1.0, 1.0)
@@ -56,7 +61,8 @@ class NoPermission(PermissionError):
 @dataclass
 class Sensors:
     cpu_temp: float | None
-    gpu_temp: float | None
+    gpu_core_temp: float | None
+    gpu_vram_temp: float | None
     sys_temp: float | None
     cpu_fan: int | None
     gpu_fan: int | None
@@ -75,6 +81,46 @@ class KbBacklight:
     brightness: int
     direction: int
     color: str     # RRGGBB as written by the firmware (already calibrated)
+
+
+def _read_nvml_gpu_temperature() -> float | None:
+    library = None
+    initialized = False
+    try:
+        library_name = ctypes.util.find_library("nvidia-ml") or "libnvidia-ml.so.1"
+        library = ctypes.CDLL(library_name)
+        library.nvmlInit_v2.argtypes = []
+        library.nvmlInit_v2.restype = ctypes.c_int
+        if library.nvmlInit_v2() != 0:
+            return None
+        initialized = True
+
+        device = ctypes.c_void_p()
+        get_handle = library.nvmlDeviceGetHandleByPciBusId_v2
+        get_handle.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_void_p)]
+        get_handle.restype = ctypes.c_int
+        if get_handle(NVIDIA_GPU_PCI_BUS_ID, ctypes.byref(device)) != 0:
+            return None
+
+        temperature = ctypes.c_uint()
+        get_temperature = library.nvmlDeviceGetTemperature
+        get_temperature.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.POINTER(ctypes.c_uint),
+        ]
+        get_temperature.restype = ctypes.c_int
+        if get_temperature(device, NVML_TEMPERATURE_GPU, ctypes.byref(temperature)) != 0:
+            return None
+        return float(temperature.value) if temperature.value > 0 else None
+    except (AttributeError, OSError):
+        return None
+    finally:
+        if initialized and library is not None:
+            try:
+                library.nvmlShutdown()
+            except AttributeError:
+                pass
 
 
 def calibrate(color: str) -> str:
@@ -142,22 +188,39 @@ class Hardware:
     # -- monitoring ----------------------------------------------------------
 
     def sensors(self) -> Sensors:
-        self.require()
-
         def num(name, scale=1.0):
             try:
                 return int(self._get(self.hwmon, name)) / scale
-            except (OSError, ValueError):
+            except (DriverMissing, OSError, ValueError):
                 return None
 
         cpu_fan, gpu_fan = num("fan1_input"), num("fan2_input")
         return Sensors(
             cpu_temp=num("temp1_input", 1000),
-            gpu_temp=num("temp2_input", 1000),
+            gpu_core_temp=_read_nvml_gpu_temperature(),
+            gpu_vram_temp=self._read_gpu_vram_temperature(),
             sys_temp=num("temp3_input", 1000),
             cpu_fan=None if cpu_fan is None else int(cpu_fan),
             gpu_fan=None if gpu_fan is None else int(gpu_fan),
         )
+
+    def _read_gpu_vram_temperature(self) -> float | None:
+        thermal_root = os.path.join(self.sysfs, "class", "thermal")
+        for zone in glob.glob(os.path.join(thermal_root, "thermal_zone*")):
+            try:
+                if self._read_sysfs_file(os.path.join(zone, "type")) != "SEN3":
+                    continue
+                raw = int(self._read_sysfs_file(os.path.join(zone, "temp")))
+            except (OSError, ValueError):
+                continue
+            if raw > 0:
+                return raw / 1000.0
+        return None
+
+    @staticmethod
+    def _read_sysfs_file(path: str) -> str:
+        with open(path) as f:
+            return f.read().strip()
 
     # -- operating mode ------------------------------------------------------
 

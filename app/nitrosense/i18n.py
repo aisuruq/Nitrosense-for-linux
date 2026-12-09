@@ -29,6 +29,8 @@ _STRINGS = {
     },
     "System status": {"en": "System status", "es": "Estado del sistema"},
     "System": {"en": "System", "es": "Sistema"},
+    "NVIDIA GPU Core": {"en": "NVIDIA GPU Core", "es": "Núcleo de GPU NVIDIA"},
+    "NVIDIA VRAM": {"en": "NVIDIA VRAM", "es": "VRAM NVIDIA"},
     "CPU fan": {"en": "CPU fan", "es": "Ventilador CPU"},
     "GPU fan": {"en": "GPU fan", "es": "Ventilador GPU"},
     "CPU usage": {"en": "CPU usage", "es": "Uso de CPU"},
@@ -120,9 +122,9 @@ _STRINGS = {
     "Thermal": {"en": "Thermal", "es": "Termómetro"},
     "CPU load": {"en": "CPU load", "es": "Carga de CPU"},
     "Ember": {"en": "Ember", "es": "Brasas"},
-    "Left = CPU, right = GPU: blue to red based on temperature": {
-        "en": "Left = CPU, right = GPU: blue to red based on temperature",
-        "es": "Izquierda = CPU, derecha = GPU: del azul al rojo según la temperatura",
+    "Left = CPU, right = GPU Core: blue to red based on temperature": {
+        "en": "Left = CPU, right = GPU Core: blue to red based on temperature",
+        "es": "Izquierda = CPU, derecha = núcleo de GPU: del azul al rojo según la temperatura",
     },
     "Smooth gradient between two colours": {
         "en": "Smooth gradient between two colours",

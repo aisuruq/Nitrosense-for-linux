@@ -16,7 +16,7 @@ ZONES = 4
 
 # mode id -> (label, one-line description); the GUI and the CLI both read this.
 MODES = {
-    "thermal": ("Thermal", "Left = CPU, right = GPU: blue to red based on temperature"),
+    "thermal": ("Thermal", "Left = CPU, right = GPU Core: blue to red based on temperature"),
     "aurora": ("Aurora", "Smooth gradient between two colours"),
     "load": ("CPU load", "Bar fills according to processor usage"),
     "ember": ("Ember", "Flickering warm-toned fire effect"),
@@ -46,7 +46,7 @@ UNLIT = 0.06      # brightness of the empty zones of the load bar
 @dataclass
 class Context:
     cpu_temp: float | None = None
-    gpu_temp: float | None = None
+    gpu_core_temp: float | None = None
     cpu_load: float = 0.0           # 0..1
     color1: str = "ff3b00"
     color2: str = "0066ff"
@@ -86,7 +86,7 @@ def _valid(temp: float | None) -> bool:
 
 def thermal(t: float, ctx: Context) -> list[tuple[float, float, float]]:
     cpu = ctx.cpu_temp if _valid(ctx.cpu_temp) else None
-    gpu = ctx.gpu_temp if _valid(ctx.gpu_temp) else None
+    gpu = ctx.gpu_core_temp if _valid(ctx.gpu_core_temp) else None
     if cpu is None and gpu is None:
         return [(40.0, 40.0, 40.0)] * ZONES
     cpu = cpu if cpu is not None else gpu

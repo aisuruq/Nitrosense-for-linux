@@ -87,9 +87,19 @@ Respuesta: valor de 16 bits en los bytes 1-2.
 | 0x02 | C1FR | ventilador CPU (RPM) |
 | 0x03 | SKTB | temperatura del sistema (°C) |
 | 0x06 | G1FR | ventilador GPU (RPM) |
-| 0x0A | SKTC | temperatura GPU (°C) |
 
 `GetGamingSysInfo(0x02)` devuelve en el byte 5 el estado de *battery boost* (`BBMS`).
+
+El firmware también define el sensor `SKTC` en `GetGamingSysInfo(0x0A)`, pero no se
+publica como temperatura GPU en hwmon: en Acer Nitro 5 AN515-57 con BIOS V1.17 se
+observó que devolvía un búfer ACPI de ocho bytes a cero mientras los sensores CPU y
+sistema eran válidos. El canal hwmon `temp2` queda deliberadamente sin exportar para
+evitar presentar ese dato como temperatura de núcleo NVIDIA.
+
+La aplicación obtiene la temperatura del núcleo NVIDIA desde NVML, seleccionando el
+dispositivo PCI `00000000:01:00.0`; la VRAM se lee de la zona térmica ACPI cuyo tipo es
+`SEN3`. Ambos sensores son opcionales y se muestran como no disponibles cuando no se
+pueden leer. No se infiere la temperatura de la GPU Intel a partir de la CPU.
 
 ### Ventiladores
 

@@ -33,11 +33,10 @@ check "driver ligado al GUID de juego"   nitrosense         "$(basename "$(readl
 check "driver ligado a APGeAction"       nitrosense-generic "$(basename "$(readlink "$A/driver")")"
 check "hwmon registrado"                 nitrosense         "$(cat "$H/name")"
 
-echo "--- sensores (GetGamingSysInfo -> GGSI real)"
+echo "--- sensores WMI conservados"
 check "temp1 CPU"        45000 "$(cat "$H/temp1_input")"
-check "temp2 GPU"        55000 "$(cat "$H/temp2_input")"
 check "temp3 sistema"    32000 "$(cat "$H/temp3_input")"
-check "etiqueta temp2"   GPU   "$(cat "$H/temp2_label")"
+check "temp2 WMI no exportada" absent "$([ -e "$H/temp2_input" ] && echo present || echo absent)"
 check "fan1 RPM (auto)"  2200  "$(cat "$H/fan1_input")"
 check "fan2 RPM (auto)"  2200  "$(cat "$H/fan2_input")"
 

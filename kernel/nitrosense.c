@@ -66,7 +66,6 @@ enum ns_sensor {
 	NS_SENSOR_CPU_FAN		= 0x02,	/* C1FR */
 	NS_SENSOR_SYS_TEMP		= 0x03,	/* SKTB */
 	NS_SENSOR_GPU_FAN		= 0x06,	/* G1FR */
-	NS_SENSOR_GPU_TEMP		= 0x0A,	/* SKTC */
 };
 
 /* Get/SetGamingMiscSetting indexes */
@@ -149,7 +148,8 @@ static int ns_call(struct wmi_device *wdev, u32 method, const u8 *in, size_t in_
 
 	status = wmidev_evaluate_method(wdev, 0, method, &input, &output);
 	if (ACPI_FAILURE(status)) {
-		dev_dbg(&wdev->dev, "method %u failed: %s\n", method, acpi_format_exception(status));
+		dev_dbg(&wdev->dev, "method %u failed: %s\n",
+			method, acpi_format_exception(status));
 		return -EIO;
 	}
 
@@ -160,13 +160,37 @@ static int ns_call(struct wmi_device *wdev, u32 method, const u8 *in, size_t in_
 
 	switch (obj->type) {
 	case ACPI_TYPE_BUFFER:
-		memcpy(out, obj->buffer.pointer, min_t(size_t, obj->buffer.length, out_len));
+		if (obj->buffer.length && !obj->buffer.pointer) {
+			ret = -EPROTO;
+			break;
+		}
+
+		dev_dbg(&wdev->dev,
+			"method %u: BUFFER len=%zu data=%*ph\n",
+			method,
+			(size_t)obj->buffer.length,
+			(int)min_t(size_t, obj->buffer.length, 16),
+			obj->buffer.pointer);
+
+		if (obj->buffer.length)
+			memcpy(out, obj->buffer.pointer,
+			       min_t(size_t, obj->buffer.length, out_len));
 		break;
+
 	case ACPI_TYPE_INTEGER:
+		dev_dbg(&wdev->dev,
+			"method %u: INTEGER value=0x%016llx\n",
+			method,
+			(unsigned long long)obj->integer.value);
+
 		for (i = 0; i < out_len && i < sizeof(u64); i++)
 			out[i] = obj->integer.value >> (8 * i);
 		break;
+
 	default:
+		dev_dbg(&wdev->dev,
+			"method %u: unsupported ACPI object type=%u\n",
+			method, obj->type);
 		ret = -EPROTO;
 	}
 
@@ -282,12 +306,15 @@ static int ns_set_fan_speed(struct ns_gaming *ns, int fan, u8 percent)
  * pwmN_enable follows the hwmon ABI: 0 = full speed, 1 = manual, 2 = automatic
  */
 
-static const u8 ns_temp_sensors[] = { NS_SENSOR_CPU_TEMP, NS_SENSOR_GPU_TEMP, NS_SENSOR_SYS_TEMP };
-static const char * const ns_temp_labels[] = { "CPU", "GPU", "System" };
+/* temp2 is hidden: the firmware SKTC value is not a reliable NVIDIA core reading. */
+static const u8 ns_temp_sensors[] = { NS_SENSOR_CPU_TEMP, 0, NS_SENSOR_SYS_TEMP };
+static const char * const ns_temp_labels[] = { "CPU", NULL, "System" };
 
 static umode_t ns_hwmon_is_visible(const void *data, enum hwmon_sensor_types type,
 				   u32 attr, int channel)
 {
+	if (type == hwmon_temp && channel == 1)
+		return 0;
 	if (type == hwmon_pwm)
 		return 0644;
 	return 0444;
@@ -301,6 +328,8 @@ static int ns_hwmon_read(struct device *dev, enum hwmon_sensor_types type, u32 a
 
 	switch (type) {
 	case hwmon_temp:
+		if (channel == 1)
+			return -ENODATA;
 		ret = ns_get_sensor(ns, ns_temp_sensors[channel], val);
 		if (!ret)
 			*val *= 1000;
@@ -343,6 +372,8 @@ static int ns_hwmon_read_string(struct device *dev, enum hwmon_sensor_types type
 {
 	switch (type) {
 	case hwmon_temp:
+		if (channel == 1)
+			return -ENODATA;
 		*str = ns_temp_labels[channel];
 		return 0;
 	case hwmon_fan:

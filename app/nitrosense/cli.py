@@ -41,7 +41,8 @@ def cmd_status(hw: Hardware, args) -> int:
     data = {
         "available": hw.available,
         "writable": hw.writable(),
-        "cpu_temp": None, "gpu_temp": None, "system_temp": None,
+        "cpu_temp": None, "gpu_temperature": None, "vram_temperature": None,
+        "gpu_temp": None, "system_temp": None,
         "cpu_fan_rpm": None, "gpu_fan_rpm": None,
         "operating_mode": None, "operating_modes": [],
         "fans": {},
@@ -49,22 +50,38 @@ def cmd_status(hw: Hardware, args) -> int:
         "state_exists": os.path.isfile(st.SYSTEM_STATE),
         "state_valid": st.load_validated() is not None,
     }
+
+    def t(v):
+        return "n/d" if v is None else f"{v:.0f} °C"
+
+    try:
+        s = hw.sensors()
+        data.update(
+            cpu_temp=s.cpu_temp,
+            gpu_temperature=s.gpu_core_temp,
+            vram_temperature=s.gpu_vram_temp,
+            gpu_temp=s.gpu_core_temp,  # Backward-compatible alias for GPU Core.
+            system_temp=s.sys_temp,
+            cpu_fan_rpm=s.cpu_fan,
+            gpu_fan_rpm=s.gpu_fan,
+        )
+    except (OSError, DriverMissing, ValueError) as e:
+        errors.append(f"sensores/hwmon: {e}")
+
     if not hw.available:
-        data["errors"] = ["The 'nitrosense' driver is not loaded. Run: sudo modprobe nitrosense"]
+        errors.append("The 'nitrosense' driver is not loaded. Run: sudo modprobe nitrosense")
+        data["errors"] = errors
         if args.json:
             print(json.dumps(data, indent=2))
         else:
             print("NitroSense    no disponible")
+            print(f"CPU            {t(data['cpu_temp']):>8}")
+            print(f"GPU Core       {t(data['gpu_temperature']):>8}")
+            print(f"GPU VRAM       {t(data['vram_temperature']):>8}")
+            print(f"System         {t(data['system_temp']):>8}")
             print("Diagnosis     The 'nitrosense' driver is not loaded")
             print("Action        Run: sudo modprobe nitrosense", file=sys.stderr)
         return 2
-
-    try:
-        s = hw.sensors()
-        data.update(cpu_temp=s.cpu_temp, gpu_temp=s.gpu_temp, system_temp=s.sys_temp,
-                    cpu_fan_rpm=s.cpu_fan, gpu_fan_rpm=s.gpu_fan)
-    except (OSError, DriverMissing, ValueError) as e:
-        errors.append(f"sensores/hwmon: {e}")
 
     for key, getter in (("operating_mode", hw.get_mode), ("operating_modes", hw.mode_choices)):
         try:
@@ -96,11 +113,10 @@ def cmd_status(hw: Hardware, args) -> int:
         print(json.dumps(data, indent=2))
         return 0
 
-    def t(v):
-        return "n/d" if v is None else f"{v:.0f} °C"
-
     print(f"CPU            {t(data['cpu_temp']):>8}   fan {data['cpu_fan_rpm'] or 0:>5} RPM")
-    print(f"GPU            {t(data['gpu_temp']):>8}   fan {data['gpu_fan_rpm'] or 0:>5} RPM")
+    print(f"GPU Core       {t(data['gpu_temperature']):>8}")
+    print(f"GPU VRAM       {t(data['vram_temperature']):>8}")
+    print(f"GPU fan        {data['gpu_fan_rpm'] or 0:>5} RPM")
     print(f"System         {t(data['system_temp']):>8}")
     print(f"Mode           {data['operating_mode']}  (available: {' '.join(data['operating_modes'])})")
     for f in FANS:

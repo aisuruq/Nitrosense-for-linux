@@ -20,7 +20,8 @@
 
 ## Funciones
 
-- Temperaturas y velocidad de los ventiladores (CPU, GPU, sistema)
+- Temperaturas: CPU y sistema mediante hwmon de NitroSense, núcleo de GPU NVIDIA mediante NVML y VRAM NVIDIA mediante la zona térmica ACPI `SEN3`
+- Velocidad de los ventiladores de CPU y GPU
 - Modos de funcionamiento: Silencio, Predeterminado, Extremo, Turbo
 - Ventiladores: Automático, Máximo o velocidad personalizada por ventilador, y CoolBoost
 - Teclado RGB: estático 4 zonas, respiración, neón, ola, desplazamiento, zoom
@@ -30,6 +31,9 @@
 
 La interfaz gráfica está disponible en **inglés y español**; el idioma se elige en Ajustes.
 Los comandos y diagnósticos de la CLI están en inglés.
+Las lecturas del núcleo y de la VRAM NVIDIA son independientes; los sensores no disponibles
+aparecen como `n/d`. No se muestra la temperatura de la GPU Intel porque no hay un sensor
+independiente disponible.
 
 ## Probado en
 

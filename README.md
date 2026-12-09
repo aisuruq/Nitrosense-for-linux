@@ -20,7 +20,8 @@
 
 ## Features
 
-- Temperatures and fan speeds (CPU, GPU, system)
+- Temperatures: CPU and system via NitroSense hwmon, NVIDIA GPU Core via NVML, and NVIDIA VRAM via ACPI thermal zone `SEN3`
+- Fan speeds for CPU and GPU
 - Performance modes: Quiet, Default, Extreme, Turbo
 - Fans: Auto, Max or Custom speed per fan, plus CoolBoost
 - RGB keyboard: static 4 zones, breathing, neon, wave, shifting, zoom
@@ -30,6 +31,8 @@
 
 > The GUI supports **English and Spanish**; select the language in Settings. CLI commands
 > and diagnostics are in English.
+> NVIDIA Core and VRAM readings are independent; unavailable sensors show as `n/d`.
+> Intel GPU temperature is not displayed because no separate sensor is available.
 
 ## Tested on
 
